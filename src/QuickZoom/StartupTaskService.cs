@@ -49,7 +49,7 @@ internal static class StartupTaskService
             }
 
             StartupTaskInfo info = ForCurrentUser(QueryStatusInfo(ElevatedStartupTaskName));
-            _cachedInfo = info;
+            Volatile.Write(ref _cachedInfo, info);
             _cachedInfoAtUtc = DateTime.UtcNow;
             return info;
         }
@@ -85,7 +85,7 @@ internal static class StartupTaskService
     {
         lock (CacheSync)
         {
-            _cachedInfo = null;
+            Volatile.Write(ref _cachedInfo, null);
             _cachedInfoAtUtc = DateTime.MinValue;
         }
     }
@@ -124,23 +124,11 @@ internal static class StartupTaskService
         return false;
     }
 
-    internal static string GetStatusLabel(UiLanguage language)
-    {
-        return FormatStatusLabel(GetStatus(), language);
-    }
+    // A background schtasks query can hold CacheSync for several seconds.
+    internal static string GetCachedStatusLabel(UiLanguage language) =>
+        FormatStatusLabel(Volatile.Read(ref _cachedInfo)?.Status ?? StartupTaskStatus.Unknown, language);
 
-    internal static string GetCachedStatusLabel(UiLanguage language)
-    {
-        StartupTaskStatus status;
-        lock (CacheSync)
-        {
-            status = _cachedInfo?.Status ?? StartupTaskStatus.Unknown;
-        }
-
-        return FormatStatusLabel(status, language);
-    }
-
-    private static string FormatStatusLabel(StartupTaskStatus status, UiLanguage language)
+    internal static string FormatStatusLabel(StartupTaskStatus status, UiLanguage language)
     {
         return status switch
         {
@@ -187,7 +175,7 @@ internal static class StartupTaskService
 
             if (process.ExitCode == 0)
             {
-                return ParseTaskXmlCore(output, expectedExePath);
+                return ParseTaskXml(output, expectedExePath);
             }
 
             string combined = (output + Environment.NewLine + error).Trim();
@@ -218,10 +206,7 @@ internal static class StartupTaskService
         }
     }
 
-    private static StartupTaskInfo ParseTaskXml(string xml)
-        => ParseTaskXmlCore(xml, expectedExePath: null);
-
-    private static StartupTaskInfo ParseTaskXmlCore(string xml, string? expectedExePath)
+    private static StartupTaskInfo ParseTaskXml(string xml, string? expectedExePath)
     {
         try
         {

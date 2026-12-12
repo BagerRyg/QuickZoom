@@ -45,7 +45,7 @@ internal static class FirstRunSetup
 
         // Existing installations predate this setup marker and must not receive
         // an unexpected first-run prompt after updating.
-        if (File.Exists(AppPaths.SettingsPath) || File.Exists(AppPaths.LegacySettingsPath))
+        if (File.Exists(AppPaths.SettingsPath))
         {
             TryWriteCompletionState();
             return false;
@@ -393,21 +393,17 @@ internal static class FirstRunSetup
 
     private static FirstRunSetupSelection ReadInitialSelection(string? settingsPath = null)
     {
-        UiLanguage language = UiText.GetStartupLanguage();
+        UiLanguage? language = null;
         int themeMode = ThemeAuto;
         int fontSize = FontDefault;
-        Keys enableKey = Keys.Menu;
+        var shortcuts = (Enable: Keys.Menu, Invert: Keys.I, Follow: Keys.F);
         bool strictDataMode = false;
 
-        foreach (string path in settingsPath != null ? new[] { settingsPath } : new[] { AppPaths.SettingsPath, AppPaths.LegacySettingsPath })
+        string path = settingsPath ?? AppPaths.SettingsPath;
+        try
         {
-            try
+            if (File.Exists(path))
             {
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
-
                 using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
                 JsonElement root = document.RootElement;
                 if (root.TryGetProperty("StrictDataMode", out JsonElement strictValue) &&
@@ -433,29 +429,31 @@ internal static class FirstRunSetup
                     fontSize = fontNumber;
                 }
 
-                if (root.TryGetProperty("EnableKey", out JsonElement enableKeyValue) &&
-                    enableKeyValue.TryGetInt32(out int enableKeyNumber))
-                {
-                    enableKey = TrayContext.NormalizeShortcutKey(enableKeyNumber, Keys.Menu);
-                }
-
-                break;
+                int ReadKey(string name, Keys fallback) =>
+                    root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number &&
+                    value.TryGetInt32(out int key) ? key : (int)fallback;
+                shortcuts = TrayContext.NormalizeShortcuts(ReadKey("EnableKey", Keys.Menu),
+                    ReadKey("InvertKey", Keys.I), ReadKey("FollowCursorKey", Keys.F));
             }
-            catch (Exception ex)
-            {
-                ErrorLog.WriteThrottled("FirstRunSetup.ReadSettings", ex);
-            }
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.WriteThrottled("FirstRunSetup.ReadSettings", ex);
         }
 
         // Replaying setup must preserve the user's existing appearance choice.
         return new FirstRunSetupSelection(
-            language,
+            language ?? UiText.GetDefaultLanguage(),
             themeMode,
             fontSize,
-            enableKey,
+            shortcuts.Enable,
             StartupServiceWasSkipped(),
             ReadPreferredSetupView(),
-            strictDataMode);
+            strictDataMode)
+        {
+            InvertKey = shortcuts.Invert,
+            FollowCursorKey = shortcuts.Follow
+        };
     }
 
     private static void SaveSelection(FirstRunSetupSelection selection, string? settingsPath = null)
@@ -466,6 +464,8 @@ internal static class FirstRunSetup
         settings["ThemeMode"] = selection.ThemeMode;
         settings["UiFontSize"] = selection.FontSize;
         settings["EnableKey"] = (int)selection.EnableKey;
+        settings["InvertKey"] = (int)selection.InvertKey;
+        settings["FollowCursorKey"] = (int)selection.FollowCursorKey;
         settings["StrictDataMode"] = selection.StrictDataMode;
 
         WriteJsonAtomically(path, settings.ToJsonString(new JsonSerializerOptions
@@ -476,45 +476,38 @@ internal static class FirstRunSetup
 
     private static JsonObject? ReadSettingsObject(string? settingsPath = null)
     {
-        foreach (string path in settingsPath != null ? new[] { settingsPath } : new[] { AppPaths.SettingsPath, AppPaths.LegacySettingsPath })
+        string path = settingsPath ?? AppPaths.SettingsPath;
+        if (!File.Exists(path)) return null;
+
+        try
         {
-            try
+            JsonObject settings = JsonNode.Parse(File.ReadAllText(path)) as JsonObject
+                ?? throw new JsonException("The settings file must contain an object.");
+            var filtered = new JsonObject();
+            foreach ((string key, JsonNode? value) in settings)
             {
-                if (!File.Exists(path))
+                if (value is JsonValue scalar &&
+                    (scalar.TryGetValue<int>(out _) || scalar.TryGetValue<bool>(out _)) &&
+                    TrayContext.IsKnownSetting(key))
+                    filtered[key] = value.DeepClone();
+                else if (key == "SelectedMonitorDeviceNames" && value is JsonArray names)
                 {
-                    continue;
+                    var validNames = new JsonArray();
+                    foreach (JsonNode? name in names)
+                        if (name is JsonValue text && text.TryGetValue<string>(out string? device) &&
+                            Screen.AllScreens.Any(screen => screen.DeviceName == device))
+                            validNames.Add(device);
+                    filtered[key] = validNames;
                 }
-
-                JsonObject settings = JsonNode.Parse(File.ReadAllText(path)) as JsonObject
-                    ?? throw new JsonException("The settings file must contain an object.");
-                var filtered = new JsonObject();
-                foreach ((string key, JsonNode? value) in settings)
-                {
-                    if (value is JsonValue scalar &&
-                        (scalar.TryGetValue<int>(out _) || scalar.TryGetValue<bool>(out _)) &&
-                        key != "DebugLoggingEnabled" && TrayContext.IsKnownSetting(key))
-                        filtered[key] = value.DeepClone();
-                    else if (key == "SelectedMonitorDeviceNames" && value is JsonArray names)
-                    {
-                        var validNames = new JsonArray();
-                        foreach (JsonNode? name in names)
-                            if (name is JsonValue text && text.TryGetValue<string>(out string? device) &&
-                                Screen.AllScreens.Any(screen => screen.DeviceName == device))
-                                validNames.Add(device);
-                        filtered[key] = validNames;
-                    }
-                }
-                return filtered;
             }
-            catch (Exception ex)
-            {
-                ErrorLog.WriteThrottled("FirstRunSetup.ReadObject", ex);
-                // Do not replace unreadable preferences with only the setup choices.
-                throw;
-            }
+            return filtered;
         }
-
-        return null;
+        catch (Exception ex)
+        {
+            ErrorLog.WriteThrottled("FirstRunSetup.ReadObject", ex);
+            // Do not replace unreadable preferences with only the setup choices.
+            throw;
+        }
     }
 
     private static int ReadCompletedVersion()
@@ -611,7 +604,11 @@ internal static class FirstRunSetup
         Keys EnableKey,
         bool StartupServiceSkipped,
         SetupViewMode ViewMode,
-        bool StrictDataMode = false);
+        bool StrictDataMode = false)
+    {
+        internal Keys InvertKey { get; init; } = Keys.I;
+        internal Keys FollowCursorKey { get; init; } = Keys.F;
+    }
 
     internal enum SetupViewMode
     {
@@ -663,7 +660,7 @@ internal static class FirstRunSetup
         Failed
     }
 
-    private sealed class FirstRunSetupForm : Form
+    private sealed class FirstRunSetupForm : Form, IMessageFilter
     {
         private const int WmNcHitTest = 0x0084;
         private const int WmNcLeftButtonDown = 0x00A1;
@@ -707,6 +704,8 @@ internal static class FirstRunSetup
         private int _themeMode;
         private int _fontSize;
         private Keys _enableKey;
+        private readonly FirstRunSetupSelection _initial;
+        private Keys _pendingSideButton;
         private bool _strictDataMode;
         private SetupViewMode _viewMode;
         private bool _capturingHotkey;
@@ -761,6 +760,7 @@ internal static class FirstRunSetup
             _themeMode = ThemeAuto;
             _fontSize = initial.FontSize;
             _enableKey = initial.EnableKey;
+            _initial = initial;
             _strictDataMode = initial.StrictDataMode;
             _viewMode = initial.ViewMode;
             _captureWindowsTextScale = captureWindowsTextScale;
@@ -2046,14 +2046,16 @@ internal static class FirstRunSetup
             Close();
         }
 
-        private FirstRunSetupSelection CurrentSelection() => new(
-                _language,
-                _themeMode,
-                _fontSize,
-                _enableKey,
-                _startupServiceSkipped,
-                _viewMode,
-                _strictDataMode);
+        private FirstRunSetupSelection CurrentSelection() => _initial with
+        {
+            Language = _language,
+            ThemeMode = _themeMode,
+            FontSize = _fontSize,
+            EnableKey = _enableKey,
+            StartupServiceSkipped = _startupServiceSkipped,
+            ViewMode = _viewMode,
+            StrictDataMode = _strictDataMode
+        };
 
         private async Task PrepareCompletionAsync()
         {
@@ -2523,15 +2525,32 @@ internal static class FirstRunSetup
 
         private void BeginHotkeyCapture()
         {
+            if (!_capturingHotkey) Application.AddMessageFilter(this);
             _capturingHotkey = true;
+            _pendingSideButton = Keys.None;
             _pendingControlKey = false;
             UpdateHotkeyRows();
             _enableHotkeyRow?.Focus();
         }
 
+        // Setup has no global input hook. Filter messages for the form and its
+        // child controls only while the activation picker is waiting for input.
+        public bool PreFilterMessage(ref Message message)
+        {
+            if (!_capturingHotkey || message.Msg is not (0x020B or 0x020C or 0x020D) || !ContainsFocus)
+                return false;
+            Keys button = TrayContext.SideButtonFromData(unchecked((int)message.WParam));
+            if (button == Keys.None) return false;
+            if (message.Msg != 0x020C) _pendingSideButton = button;
+            else if (_pendingSideButton == button) CompleteHotkeyCapture(button);
+            return true;
+        }
+
         private void CancelHotkeyCapture()
         {
+            if (_capturingHotkey) Application.RemoveMessageFilter(this);
             _capturingHotkey = false;
+            _pendingSideButton = Keys.None;
             _pendingControlKey = false;
             UpdateHotkeyRows();
         }
@@ -2619,9 +2638,7 @@ internal static class FirstRunSetup
         private void CompleteHotkeyCapture(Keys key)
         {
             _enableKey = key;
-            _capturingHotkey = false;
-            _pendingControlKey = false;
-            UpdateHotkeyRows();
+            CancelHotkeyCapture();
         }
 
         private void UpdateHotkeyRows()
@@ -2647,18 +2664,25 @@ internal static class FirstRunSetup
 
         private SetupValidation ValidateHotkey(Keys key)
         {
-            if (!IsSupportedShortcutKey(key))
+            if (!TrayContext.IsSupportedShortcutKey(key))
             {
                 return new SetupValidation(
                     SetupValidationLevel.Error,
                     T("Setup.ShortcutUnsupported"), "Setup.ShortcutUnsupported");
             }
 
-            if (key == Keys.F)
+            if (TrayContext.ShortcutKeyConflictId(key) == TrayContext.ShortcutKeyConflictId(_initial.FollowCursorKey))
             {
                 return new SetupValidation(
                     SetupValidationLevel.Error,
                     T("Setup.ShortcutFollowCursorConflict"), "Setup.ShortcutFollowCursorConflict");
+            }
+
+            if (TrayContext.ShortcutKeyConflictId(key) == TrayContext.ShortcutKeyConflictId(_initial.InvertKey))
+            {
+                return new SetupValidation(
+                    SetupValidationLevel.Error,
+                    T("Setup.ShortcutDuplicate"), "Setup.ShortcutDuplicate");
             }
 
             if (key is Keys.LWin or Keys.RWin or Keys.Menu or Keys.LMenu or Keys.RMenu)
@@ -2673,13 +2697,6 @@ internal static class FirstRunSetup
                 return new SetupValidation(
                     SetupValidationLevel.Warning,
                     T("Setup.ShortcutCapsLockWarning"), "Setup.ShortcutCapsLockWarning");
-            }
-
-            if (key is Keys.I or Keys.Z)
-            {
-                return new SetupValidation(
-                    SetupValidationLevel.Warning,
-                    T("Setup.ShortcutActionKeyWarning", KeyLabel(key)), "Setup.ShortcutActionKeyWarning");
             }
 
             if (key is Keys.Enter or Keys.Return || key == (Keys)FnVirtualKey)
@@ -2704,19 +2721,9 @@ internal static class FirstRunSetup
             return ValidateHotkey(_enableKey).Level == SetupValidationLevel.Error;
         }
 
-        private static bool IsSupportedShortcutKey(Keys key)
-        {
-            return key == (Keys)FnVirtualKey ||
-                   key != Keys.None &&
-                   key != Keys.KeyCode &&
-                   key != Keys.Modifiers &&
-                   key != Keys.ProcessKey &&
-                   key != Keys.Packet;
-        }
-
         private static bool IsRecommendedShortcutKey(Keys key)
         {
-            if (key is Keys.ControlKey or Keys.LControlKey or Keys.RControlKey or
+            if (key is Keys.XButton1 or Keys.XButton2 or Keys.ControlKey or Keys.LControlKey or Keys.RControlKey or
                 Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey or
                 Keys.Menu or Keys.LMenu or Keys.LWin or Keys.RWin or Keys.Tab)
             {
@@ -2745,6 +2752,8 @@ internal static class FirstRunSetup
 
             return key switch
             {
+                Keys.XButton1 => T("Common.MouseButton", 4),
+                Keys.XButton2 => T("Common.MouseButton", 5),
                 Keys.ControlKey or Keys.LControlKey or Keys.RControlKey => "CTRL",
                 Keys.Menu or Keys.LMenu => "ALT",
                 Keys.RMenu => "ALTGR",
@@ -3480,6 +3489,7 @@ internal static class FirstRunSetup
         {
             if (disposing)
             {
+                if (_capturingHotkey) Application.RemoveMessageFilter(this);
                 SystemEvents.UserPreferenceChanged -= OnAccessibilityPreferenceChanged;
                 _startupHelper?.Dispose();
                 _startupHelper = null;

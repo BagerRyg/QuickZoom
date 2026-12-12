@@ -29,14 +29,9 @@ internal static class UiText
     {
         try
         {
-            foreach (string candidatePath in new[] { AppPaths.SettingsPath, AppPaths.LegacySettingsPath })
+            if (File.Exists(AppPaths.SettingsPath))
             {
-                if (!File.Exists(candidatePath))
-                {
-                    continue;
-                }
-
-                using FileStream stream = File.OpenRead(candidatePath);
+                using FileStream stream = File.OpenRead(AppPaths.SettingsPath);
                 using JsonDocument document = JsonDocument.Parse(stream);
                 if (document.RootElement.TryGetProperty("Language", out JsonElement languageElement) &&
                     languageElement.ValueKind == JsonValueKind.Number &&

@@ -7,11 +7,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <PlatformTarget>x64</PlatformTarget>
     <RollForward>Major</RollForward>
-    <Version>3.3.54</Version>
-    <FileVersion>3.3.54.355</FileVersion>
-    <InformationalVersion>3.3.54.355</InformationalVersion>
+    <Version>3.4.0</Version>
+    <FileVersion>3.4.0.358</FileVersion>
+    <InformationalVersion>3.4.0.358</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-    <AssemblyVersion>3.3.54.0</AssemblyVersion>
+    <AssemblyVersion>3.4.0.0</AssemblyVersion>
     <ApplicationIcon>assets\icons\magnifier-dark.ico</ApplicationIcon>
     <PublishTrimmed>false</PublishTrimmed>
     <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
@@ -21,7 +21,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="assets\icons\magnifier-dark.ico">
@@ -32,7 +31,7 @@
     </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>
-    <Content Include="locales\*.json">
+    <Content Include="locales\*.json" Condition="'$(PublishSingleFile)' != 'true'">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>

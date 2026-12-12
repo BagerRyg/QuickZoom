@@ -25,6 +25,12 @@ internal static class StartupReleaseChecks
             Check(Marked("IsReady"), "initialization readiness can be observed with synchronization-only access");
         Check(!Marked("IsReady"), "shutdown removes readiness");
         Type program = assembly.GetType("QuickZoom.Program", true)!;
+        MethodInfo startupFile = program.GetMethod("LooksLikeQuickZoomStartupFile", Static)!;
+        bool Matches(string name) => (bool)startupFile.Invoke(null, [Path.Combine(root, name)])!;
+        Check(Matches("QuickZoom Startup.lnk") && Matches("quickzoom2.CMD") &&
+            !Matches("QuickZoom Preview.exe") && !Matches("QuickZoomBackup.lnk") && !Matches("QuickZoom.txt"),
+            "legacy startup cleanup only matches recognized QuickZoom entries");
+
         MethodInfo completeYielding = program.GetMethod("CompleteStartupYielding", Static)!;
         FieldInfo retainedYielding = program.GetField("_startupYieldingMarker", Static)!;
         using (IDisposable pendingMarker = Mark("MarkYielding"))
@@ -64,6 +70,15 @@ internal static class StartupReleaseChecks
             "a ready replacement retains mutex ownership");
 
         Type service = assembly.GetType("QuickZoom.StartupTaskService", true)!;
+        object cacheLock = service.GetField("CacheSync", Static)!.GetValue(null)!;
+        MethodInfo label = service.GetMethod("GetCachedStatusLabel", Static)!;
+        object english = Enum.ToObject(assembly.GetType("QuickZoom.UiLanguage", true)!, 0);
+        lock (cacheLock)
+        {
+            var read = Task.Run(() => label.Invoke(null, [english]));
+            Check(read.Wait(3000) && read.Result is string { Length: > 0 },
+                "tray labels stay responsive during a background startup status query");
+        }
         Type infoType = assembly.GetType("QuickZoom.StartupTaskInfo", true)!;
         Type statusType = assembly.GetType("QuickZoom.StartupTaskStatus", true)!;
         MethodInfo forCurrentUser = service.GetMethod("ForCurrentUser", Static)!;

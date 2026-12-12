@@ -442,7 +442,6 @@ internal sealed class ToggleSwitchControl : Control
     private bool _hovered;
     private bool _pressed;
     private bool _showStateText;
-    private bool _useWarningActiveColor;
     private string _onText = string.Empty;
     private string _offText = string.Empty;
     private System.Windows.Forms.Timer? _animationTimer;
@@ -510,21 +509,6 @@ internal sealed class ToggleSwitchControl : Control
 
             _showStateText = value;
             ApplyPreferredSize();
-            Invalidate();
-        }
-    }
-
-    public bool UseWarningActiveColor
-    {
-        get => _useWarningActiveColor;
-        set
-        {
-            if (_useWarningActiveColor == value)
-            {
-                return;
-            }
-
-            _useWarningActiveColor = value;
             Invalidate();
         }
     }
@@ -661,18 +645,12 @@ internal sealed class ToggleSwitchControl : Control
         Color offTrackColor = _hovered
             ? ControlContrast.FieldHover(_palette)
             : ControlContrast.FieldBackground(_palette);
-        bool lightPalette = _palette.MenuBackground.GetBrightness() > 0.65f;
-        Color warningNormal = lightPalette ? Color.FromArgb(234, 88, 12) : Color.FromArgb(249, 115, 22);
-        Color warningHover = lightPalette ? Color.FromArgb(249, 115, 22) : Color.FromArgb(251, 146, 60);
-        Color warningPressed = lightPalette ? Color.FromArgb(194, 65, 12) : Color.FromArgb(234, 88, 12);
-        Color onTrackColor = _useWarningActiveColor
-            ? (_hovered ? warningHover : warningNormal)
-            : (_hovered ? _palette.AccentHover : _palette.Accent);
+        Color onTrackColor = _hovered ? _palette.AccentHover : _palette.Accent;
 
         if (Enabled && _pressed)
         {
             offTrackColor = ControlContrast.FieldPressed(_palette);
-            onTrackColor = _useWarningActiveColor ? warningPressed : _palette.AccentPressed;
+            onTrackColor = _palette.AccentPressed;
         }
 
         Color trackColor = Enabled
@@ -940,158 +918,6 @@ internal sealed class ToggleSwitchControl : Control
             : ControlDrawing.EffectiveBackColor(this);
         using SolidBrush brush = new(backColor);
         pevent.Graphics.FillRectangle(brush, ClientRectangle);
-    }
-}
-
-internal sealed class QuickActionTile : ModernSurfacePanel
-{
-    private readonly Panel _dot;
-    private readonly Label _titleLabel;
-    private readonly Label _stateLabel;
-    private readonly ToggleSwitchControl _toggle;
-    private ThemePalette _palette;
-    private bool _hovered;
-
-    public QuickActionTile(ThemePalette palette, string iconText, string title, string stateText, bool isOn)
-    {
-        _palette = palette;
-        CornerRadius = 9;
-        Width = 372;
-        Height = 58;
-        Margin = new Padding(0, 0, 0, 10);
-        Padding = new Padding(14, 10, 14, 10);
-        Cursor = Cursors.Hand;
-
-        var layout = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 3,
-            RowCount = 1,
-            BackColor = Color.Transparent,
-            Margin = new Padding(0),
-            Padding = new Padding(0)
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));
-
-        _dot = new Panel
-        {
-            Width = 14,
-            Height = 14,
-            Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 10, 10, 10),
-            BackColor = Color.Transparent
-        };
-        _dot.Paint += (_, e) =>
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle circleRect = new(0, 0, _dot.Width - 1, _dot.Height - 1);
-            using SolidBrush fill = new(Color.FromArgb(32, _palette.Accent));
-            using Pen border = new(Color.FromArgb(72, _palette.Accent));
-            e.Graphics.FillEllipse(fill, circleRect);
-            e.Graphics.DrawEllipse(border, circleRect);
-        };
-
-        var textRow = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Margin = new Padding(0),
-            Padding = new Padding(0),
-            BackColor = Color.Transparent
-        };
-
-        _titleLabel = new Label
-        {
-            Text = title,
-            AutoSize = true,
-            Font = ControlDrawing.UiFont("Segoe UI Semibold", 10.5f, FontStyle.Bold),
-            Margin = new Padding(0, 6, 8, 0),
-            BackColor = Color.Transparent
-        };
-
-        _stateLabel = new Label
-        {
-            Text = stateText,
-            AutoSize = true,
-            Font = ControlDrawing.UiFont("Segoe UI", 9f, FontStyle.Regular),
-            Margin = new Padding(0, 8, 0, 0),
-            BackColor = Color.Transparent
-        };
-
-        _toggle = new ToggleSwitchControl(palette)
-        {
-            IsOn = isOn,
-            Anchor = AnchorStyles.Right,
-            Margin = new Padding(0, 4, 0, 0)
-        };
-
-        textRow.Controls.Add(_titleLabel);
-        textRow.Controls.Add(_stateLabel);
-        layout.Controls.Add(_dot, 0, 0);
-        layout.Controls.Add(textRow, 1, 0);
-        layout.Controls.Add(_toggle, 2, 0);
-        Controls.Add(layout);
-
-        foreach (Control control in new Control[] { this, layout, _dot, _titleLabel, _stateLabel })
-        {
-            control.Click += (_, _) => ActionRequested?.Invoke(this, EventArgs.Empty);
-            control.MouseEnter += (_, _) => SetHovered(true);
-            control.MouseLeave += (_, _) => SetHovered(false);
-        }
-
-        _toggle.Click += (_, _) => ActionRequested?.Invoke(this, EventArgs.Empty);
-        ApplyTheme(palette);
-    }
-
-    protected override void OnCreateControl()
-    {
-        base.OnCreateControl();
-        Width = ControlDrawing.ScaleLogical(this, 372);
-        Height = ControlDrawing.ScaleLogical(this, 58);
-        Padding = new Padding(
-            ControlDrawing.ScaleLogical(this, 14),
-            ControlDrawing.ScaleLogical(this, 10),
-            ControlDrawing.ScaleLogical(this, 14),
-            ControlDrawing.ScaleLogical(this, 10));
-    }
-
-    public event EventHandler? ActionRequested;
-
-    public bool IsOn
-    {
-        get => _toggle.IsOn;
-        set => _toggle.IsOn = value;
-    }
-
-    public string StateText
-    {
-        get => _stateLabel.Text;
-        set => _stateLabel.Text = value;
-    }
-
-    public ToggleSwitchControl Toggle => _toggle;
-
-    public void ApplyTheme(ThemePalette palette)
-    {
-        _palette = palette;
-        BackColor = _hovered ? palette.ButtonHover : palette.ControlBackground;
-        BorderAlpha = _hovered ? 38 : 24;
-        _titleLabel.ForeColor = palette.Text;
-        _stateLabel.ForeColor = palette.SecondaryText;
-        _toggle.ApplyTheme(palette);
-        _dot.Invalidate();
-        Invalidate(true);
-    }
-
-    private void SetHovered(bool hovered)
-    {
-        _hovered = hovered;
-        ApplyTheme(_palette);
     }
 }
 
@@ -2141,9 +1967,14 @@ internal sealed class TrayMenuRow : Control, ISurfaceBackgroundProvider, IChildS
 
     private bool ShowsRowFocusVisual => _toggle == null && HasKeyboardFocusVisual;
 
+    internal bool Compact { get; init; }
+
     protected override void OnCreateControl()
     {
         base.OnCreateControl();
+        // Display rows keep their initial compact metrics even when rebuilt while visible.
+        if (Compact) return;
+
         Height = ControlDrawing.ScaleLogical(this, _isExpandable && !_inlineValue
             ? 60 + (int)Math.Round((ControlDrawing.UiFontScale - 1f) * 40f)
             : 44 + (int)Math.Round((ControlDrawing.UiFontScale - 1f) * 18f));
@@ -2417,167 +2248,6 @@ internal sealed class KeyBadgeControl : Control, ISurfaceBackgroundProvider
     }
 }
 
-internal sealed class ModernActionRow : ModernSurfacePanel
-{
-    private readonly Label _titleLabel;
-    private readonly Label _subtitleLabel;
-    private readonly Label _accessoryLabel;
-    private ThemePalette _palette;
-    private bool _hovered;
-    private bool _active;
-    private readonly bool _hasSubtitle;
-
-    public ModernActionRow(ThemePalette palette, string title, string subtitle = "")
-    {
-        _palette = palette;
-        _hasSubtitle = !string.IsNullOrWhiteSpace(subtitle);
-        CornerRadius = 8;
-        Width = 380;
-        Height = _hasSubtitle ? 70 : 54;
-        Margin = new Padding(0, 0, 0, 10);
-        Padding = new Padding(16, _hasSubtitle ? 10 : 8, 16, _hasSubtitle ? 10 : 8);
-        Cursor = Cursors.Hand;
-
-        var layout = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            BackColor = Color.Transparent,
-            Margin = new Padding(0),
-            Padding = new Padding(0)
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108));
-
-        var textStack = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            BackColor = Color.Transparent,
-            Margin = new Padding(0),
-            Padding = new Padding(0)
-        };
-        textStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        if (_hasSubtitle)
-        {
-            textStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        }
-
-        _titleLabel = new Label
-        {
-            Text = title,
-            AutoSize = true,
-            Font = ControlDrawing.UiFont("Segoe UI Semibold", 10.2f, FontStyle.Bold),
-            Margin = new Padding(0),
-            BackColor = Color.Transparent
-        };
-        _subtitleLabel = new Label
-        {
-            Text = subtitle,
-            AutoSize = true,
-            Font = ControlDrawing.UiFont("Segoe UI", 9f, FontStyle.Regular),
-            Margin = new Padding(0, 4, 0, 0),
-            MaximumSize = new Size(420, 0),
-            BackColor = Color.Transparent
-        };
-        textStack.Controls.Add(_titleLabel, 0, 0);
-        if (_hasSubtitle)
-        {
-            textStack.Controls.Add(_subtitleLabel, 0, 1);
-        }
-
-        _accessoryLabel = new Label
-        {
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleRight,
-            Font = ControlDrawing.UiFont("Segoe UI Semibold", 9f, FontStyle.Bold),
-            BackColor = Color.Transparent,
-            AutoEllipsis = true
-        };
-
-        layout.Controls.Add(textStack, 0, 0);
-        layout.Controls.Add(_accessoryLabel, 1, 0);
-        Controls.Add(layout);
-
-        foreach (Control control in new Control[] { this, layout, textStack, _titleLabel, _subtitleLabel, _accessoryLabel })
-        {
-            control.Click += (_, _) => OnClick(EventArgs.Empty);
-            control.MouseEnter += (_, _) => SetHovered(true);
-            control.MouseLeave += (_, _) => SetHovered(false);
-        }
-
-        ApplyTheme(palette);
-    }
-
-    protected override void OnCreateControl()
-    {
-        base.OnCreateControl();
-        Width = ControlDrawing.ScaleLogical(this, 380);
-        Height = ControlDrawing.ScaleLogical(this, _hasSubtitle ? 70 : 54);
-        Padding = new Padding(
-            ControlDrawing.ScaleLogical(this, 16),
-            ControlDrawing.ScaleLogical(this, _hasSubtitle ? 10 : 8),
-            ControlDrawing.ScaleLogical(this, 16),
-            ControlDrawing.ScaleLogical(this, _hasSubtitle ? 10 : 8));
-    }
-
-    public string Title
-    {
-        get => _titleLabel.Text;
-        set => _titleLabel.Text = value;
-    }
-
-    public string Subtitle
-    {
-        get => _subtitleLabel.Text;
-        set => _subtitleLabel.Text = value;
-    }
-
-    public string AccessoryText
-    {
-        get => _accessoryLabel.Text;
-        set => _accessoryLabel.Text = value;
-    }
-
-    public bool IsActive
-    {
-        get => _active;
-        set
-        {
-            _active = value;
-            ApplyTheme(_palette);
-        }
-    }
-
-    public void ApplyTheme(ThemePalette palette)
-    {
-        _palette = palette;
-        BackColor = _hovered ? palette.ButtonHover : palette.ControlBackground;
-        if (_active)
-        {
-            BackColor = Color.FromArgb(46, palette.Accent);
-            BorderAlpha = 54;
-        }
-        else
-        {
-            BorderAlpha = _hovered ? 34 : 20;
-        }
-
-        _titleLabel.ForeColor = palette.Text;
-        _subtitleLabel.ForeColor = palette.SecondaryText;
-        _accessoryLabel.ForeColor = _active ? palette.Text : palette.SecondaryText;
-        Invalidate(true);
-    }
-
-    private void SetHovered(bool hovered)
-    {
-        _hovered = hovered;
-        ApplyTheme(_palette);
-    }
-}
-
 internal sealed class ModernButton : Control, IButtonControl
 {
     private ThemePalette _palette = ThemePalettes.Light;
@@ -2585,9 +2255,6 @@ internal sealed class ModernButton : Control, IButtonControl
     private Color _hoverBackColor;
     private Color _hoverOutlineColor = Color.Empty;
     private Color _pressedBackColor;
-    private bool _successHoverEnabled;
-    private Color _successNormalText;
-    private Color _successHoverText;
     private bool _hovered;
     private bool _pressed;
     private bool _isDefaultButton;
@@ -2645,11 +2312,6 @@ internal sealed class ModernButton : Control, IButtonControl
     {
         _hovered = hovered;
         _pressed = pressed;
-        if (_successHoverEnabled)
-        {
-            ForeColor = hovered ? _successHoverText : _successNormalText;
-        }
-
         Invalidate();
     }
 
@@ -2666,12 +2328,6 @@ internal sealed class ModernButton : Control, IButtonControl
             Math.Max(MinimumSize.Height, preferredHeight));
     }
 
-    public void SetOutlineColor(Color color)
-    {
-        _outlineColor = color;
-        Invalidate();
-    }
-
     internal void SetProminentHover(Color backgroundColor, Color outlineColor)
     {
         _hoverBackColor = backgroundColor;
@@ -2682,7 +2338,6 @@ internal sealed class ModernButton : Control, IButtonControl
     public void ApplyTheme(ThemePalette palette, bool emphasis = false, bool destructive = false, bool destructiveHoverEnabled = false)
     {
         _palette = palette;
-        _successHoverEnabled = false;
         _hoverOutlineColor = Color.Empty;
         if (AccessibilityPreferences.HighContrast)
         {
@@ -2721,35 +2376,9 @@ internal sealed class ModernButton : Control, IButtonControl
         Invalidate();
     }
 
-    public void ApplySuccessOutlineTheme(ThemePalette palette)
-    {
-        _palette = palette;
-        if (AccessibilityPreferences.HighContrast)
-        {
-            ApplyTheme(palette);
-            return;
-        }
-
-        _successHoverEnabled = true;
-        BackColor = palette.ButtonBackground;
-        _successNormalText = palette.Text;
-        Color successHoverBack = Color.FromArgb(62, 145, 86);
-        _successHoverText = ControlDrawing.ContrastText(successHoverBack);
-        ForeColor = _successNormalText;
-        _outlineColor = Color.FromArgb(72, 163, 96);
-        _hoverBackColor = successHoverBack;
-        _pressedBackColor = Color.FromArgb(50, 124, 72);
-        Invalidate();
-    }
-
     protected override void OnMouseEnter(EventArgs e)
     {
         _hovered = true;
-        if (_successHoverEnabled)
-        {
-            ForeColor = _successHoverText;
-        }
-
         base.OnMouseEnter(e);
         Invalidate();
     }
@@ -2758,11 +2387,6 @@ internal sealed class ModernButton : Control, IButtonControl
     {
         _hovered = false;
         _pressed = false;
-        if (_successHoverEnabled)
-        {
-            ForeColor = _successNormalText;
-        }
-
         base.OnMouseLeave(e);
         Invalidate();
     }
@@ -2885,7 +2509,7 @@ internal sealed class ModernButton : Control, IButtonControl
 
         if (_outlineColor != Color.Transparent)
         {
-            Color outlineColor = _isDefaultButton && !_successHoverEnabled
+            Color outlineColor = _isDefaultButton
                 ? ControlDrawing.Blend(_outlineColor, _palette.Text, 72)
                 : _outlineColor;
             if (_hovered && !_hoverOutlineColor.IsEmpty)
@@ -3389,120 +3013,6 @@ internal sealed class SettingsSidebarItem : Control, ISurfaceBackgroundProvider,
     }
 }
 
-internal sealed class ModernTabButton : Button
-{
-    private bool _selected;
-    private ThemePalette _palette;
-
-    public ModernTabButton(ThemePalette palette)
-    {
-        _palette = palette;
-        FlatStyle = FlatStyle.Flat;
-        UseVisualStyleBackColor = false;
-        AutoSize = true;
-        MinimumSize = new Size(118, 40);
-        Padding = new Padding(16, 0, 16, 0);
-        TextAlign = ContentAlignment.MiddleCenter;
-        Margin = new Padding(0, 0, 10, 0);
-        ApplyTheme(palette, false);
-    }
-
-    public bool Selected
-    {
-        get => _selected;
-        set
-        {
-            _selected = value;
-            ApplyTheme(_palette, _selected);
-        }
-    }
-
-    public void ApplyTheme(ThemePalette palette, bool selected)
-    {
-        _palette = palette;
-        _selected = selected;
-        BackColor = selected ? palette.ButtonHover : palette.ButtonBackground;
-        ForeColor = palette.Text;
-        FlatAppearance.BorderColor = selected ? palette.Accent : palette.Border;
-        FlatAppearance.MouseOverBackColor = palette.ButtonHover;
-        FlatAppearance.MouseDownBackColor = palette.ButtonPressed;
-    }
-}
-
-internal sealed class ModernTabBar : Panel
-{
-    private readonly FlowLayoutPanel _flow;
-    private readonly Dictionary<string, ModernTabButton> _buttons = new(StringComparer.Ordinal);
-    private ThemePalette _palette;
-    private string? _selectedKey;
-
-    public ModernTabBar(ThemePalette palette)
-    {
-        _palette = palette;
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        Padding = new Padding(0);
-        BackColor = Color.Transparent;
-
-        _flow = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            BackColor = Color.Transparent,
-            Margin = new Padding(0),
-            Padding = new Padding(0)
-        };
-
-        Controls.Add(_flow);
-    }
-
-    public event Action<string>? SelectionChanged;
-
-    public void SetTabs(IEnumerable<(string Key, string Text)> tabs)
-    {
-        _flow.Controls.Clear();
-        _buttons.Clear();
-
-        foreach ((string key, string text) in tabs)
-        {
-            var button = new ModernTabButton(_palette)
-            {
-                Text = text,
-                Tag = key
-            };
-            button.Click += (_, _) => SelectTab((string)button.Tag!);
-            _buttons[key] = button;
-            _flow.Controls.Add(button);
-        }
-    }
-
-    public void SelectTab(string key, bool notify = true)
-    {
-        _selectedKey = key;
-        foreach ((string buttonKey, ModernTabButton button) in _buttons)
-        {
-            button.Selected = string.Equals(buttonKey, key, StringComparison.Ordinal);
-        }
-
-        if (notify)
-        {
-            SelectionChanged?.Invoke(key);
-        }
-    }
-
-    public void ApplyTheme(ThemePalette palette)
-    {
-        _palette = palette;
-        foreach ((string key, ModernTabButton button) in _buttons)
-        {
-            button.ApplyTheme(palette, string.Equals(key, _selectedKey, StringComparison.Ordinal));
-        }
-    }
-}
-
 internal sealed class ModernDropdown : Control, ISurfaceBackgroundProvider
 {
     private const int LogicalFieldHeight = 38;
@@ -3515,7 +3025,6 @@ internal sealed class ModernDropdown : Control, ISurfaceBackgroundProvider
     private bool _hovered;
     private bool _pressed;
     private ContextMenuStrip? _activeMenu;
-    private int _menuMinimumWidth;
 
     internal sealed class MenuCapture : IDisposable
     {
@@ -3607,12 +3116,6 @@ internal sealed class ModernDropdown : Control, ISurfaceBackgroundProvider
     }
 
     public string? SelectedItem => _selectedIndex >= 0 && _selectedIndex < _items.Count ? _items[_selectedIndex] : null;
-
-    public int MenuMinimumWidth
-    {
-        get => _menuMinimumWidth;
-        set => _menuMinimumWidth = Math.Max(0, value);
-    }
 
     public override Size GetPreferredSize(Size proposedSize)
     {
@@ -3904,7 +3407,7 @@ internal sealed class ModernDropdown : Control, ISurfaceBackgroundProvider
     {
         Rectangle anchorBounds = anchorBoundsOverride ?? RectangleToScreen(ClientRectangle);
         Rectangle workingArea = workingAreaOverride ?? Screen.FromRectangle(anchorBounds).WorkingArea;
-        int desiredWidth = Math.Max(Math.Max(Width, MinimumSize.Width), _menuMinimumWidth);
+        int desiredWidth = Math.Max(Width, MinimumSize.Width);
         foreach (string itemText in _items)
         {
             int textWidth = TextRenderer.MeasureText(itemText, Font).Width;
@@ -4991,12 +4494,10 @@ internal sealed class SettingsSection : Panel
 
     public void ClearRows()
     {
-        foreach (Control control in _rows.Controls)
-        {
-            control.Dispose();
-        }
+        // Dispose removes each child from the live collection.
+        for (int i = _rows.Controls.Count - 1; i >= 0; i--)
+            _rows.Controls[i].Dispose();
 
-        _rows.Controls.Clear();
         _rows.RowStyles.Clear();
         _rows.RowCount = 0;
         _nextRowIndex = 0;
@@ -6825,8 +6326,8 @@ internal sealed class SettingsForm : Form
         }
 
         var reversePath = new List<int>();
-        Control? current = control;
-        while (current != null && current != this)
+        Control current = control;
+        while (current != this)
         {
             Control? parent = current.Parent;
             if (parent == null)

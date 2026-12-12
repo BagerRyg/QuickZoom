@@ -1,10 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
-using System.IO;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -12,9 +9,6 @@ namespace QuickZoom;
 
 internal sealed partial class TrayContext : ApplicationContext
 {
-    [DllImport("user32.dll")]
-    private static extern int ShowCursor(bool bShow);
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetSystemCursor(IntPtr hcur, uint id);
 
@@ -112,14 +106,6 @@ internal sealed partial class TrayContext : ApplicationContext
         Right = 3
     }
 
-    private enum TrackingSource
-    {
-        MouseCursor = 0,
-        KeyboardFocus = 1,
-        TextCaret = 2,
-        SelectedElement = 3
-    }
-
     private NotifyIcon _tray = null!;
     private Icon? _iconRef;
     private Control _uiInvoker = null!;
@@ -128,7 +114,7 @@ internal sealed partial class TrayContext : ApplicationContext
     private TrayPopupWindow? _trayPopup;
     private bool _useDarkTheme;
     private ThemeMode _themeMode = ThemeMode.AutoSystem;
-    private UiLanguage _language = UiText.GetStartupLanguage();
+    private UiLanguage _language;
     private UiFontSize _uiFontSize = UiFontSize.Default;
 
     // Hook + timers
@@ -171,7 +157,6 @@ internal sealed partial class TrayContext : ApplicationContext
     private LensShape _lensShape = LensShape.Rectangle;
     private DockPosition _dockPosition = DockPosition.Top;
     private int _dockSizePercent = 25;
-    private TrackingSource _trackingSource = TrackingSource.MouseCursor;
     private PointF? _smoothedLensCenter;
 
     // Animation
@@ -253,7 +238,7 @@ internal sealed partial class TrayContext : ApplicationContext
     private readonly Dictionary<string, MonitorMagnifierWindow> _monitorWindows = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Point> _lastAnchorByMonitor = new(StringComparer.OrdinalIgnoreCase);
     private OverlayMagnifierWindow? _overlayWindow;
-    private bool _useCursorMonitorSelection;
+    private bool UseCursorMonitorSelection => _displaySelectionMode == DisplaySelectionMode.MonitorUnderCursor;
     private DisplaySelectionMode _displaySelectionMode = DisplaySelectionMode.AllDisplays;
     private bool _suspendPerMonitorTrackingForMenu;
     private bool _suspendPerMonitorTrackingForShellUi;
@@ -288,7 +273,6 @@ internal sealed partial class TrayContext : ApplicationContext
 
     // Settings
     private readonly string _settingsPath = AppPaths.SettingsPath;
-    private readonly string _legacySettingsPath = AppPaths.LegacySettingsPath;
 
     public TrayContext(
         string? startupReadyEventName = null,

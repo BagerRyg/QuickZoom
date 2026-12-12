@@ -479,6 +479,8 @@ internal sealed partial class TrayContext
         void ResizeAndCapture(Size size, string fileName)
         {
             form.Size = size;
+            // Live resize coalesces layout via BeginInvoke. Process that work before measuring.
+            Application.DoEvents();
             ValidateVisibleControlBounds();
             CaptureWindow(form, Path.Combine(outputDirectory, fileName));
         }
@@ -753,6 +755,7 @@ internal sealed partial class TrayContext
         if (requireUpwardPlacement && form.Height > form.MinimumSize.Height)
         {
             form.Height = form.MinimumSize.Height;
+            Application.DoEvents();
         }
 
         form.EnsureControlVisibleForCapture(dropdown);
@@ -785,7 +788,7 @@ internal sealed partial class TrayContext
 
             if (!workingArea.Contains(menuBounds))
             {
-                throw new InvalidOperationException($"Dropdown '{accessibleName}' rendered outside the working area.");
+                throw new InvalidOperationException($"Dropdown '{accessibleName}' at {menuBounds} rendered outside {workingArea}. Field {dropdownBounds}.");
             }
 
             int preferredFieldHeight = dropdown.GetPreferredSize(Size.Empty).Height;

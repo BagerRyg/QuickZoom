@@ -19,7 +19,6 @@ internal static class PersistenceReleaseChecks
             string path = Path.Combine(root, "slow-save-" + strict + ".json");
             File.WriteAllText(path, "{\"StepPercent\":30}");
             Set("_settingsPath", path);
-            Set("_legacySettingsPath", path);
             Set("_screenshotMode", false);
             Set("_runtimeStopped", true);
             Call("LoadSettings");

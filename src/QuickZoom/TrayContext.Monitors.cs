@@ -75,15 +75,6 @@ internal sealed partial class TrayContext
             }
         }
 
-        if (_displaySelectionMode == DisplaySelectionMode.MonitorUnderCursor)
-        {
-            _useCursorMonitorSelection = true;
-        }
-        else
-        {
-            _useCursorMonitorSelection = false;
-        }
-
         _cachedSelectedScreens = null;
     }
 
@@ -116,29 +107,31 @@ internal sealed partial class TrayContext
             return;
         }
 
-        _trayPopup?.PrepareContentUpdate();
+        _trayPopup?.PrepareContentUpdate(_displayOptionsHost);
 
         ThemePalette palette = CurrentTheme;
         EnsureSelectedMonitorsValid();
         _displayOptionsHost.SuspendLayout();
-        _displayOptionsHost.Controls.Clear();
+        for (int i = _displayOptionsHost.Controls.Count - 1; i >= 0; i--)
+            _displayOptionsHost.Controls[i].Dispose();
         int rowWidth = Math.Max(
             ControlDrawing.ScaleLogical(_displayOptionsHost, 180),
             (_displayOptionsHost.Width > 0 ? _displayOptionsHost.Width : _displayOptionsHost.MinimumSize.Width) - _displayOptionsHost.Padding.Horizontal);
 
-        var cursorRow = new TrayMenuRow(palette, L("Tray.MonitorUnderCursor"), _useCursorMonitorSelection ? L("Tray.DisplaySelected") : string.Empty)
+        var cursorRow = new TrayMenuRow(palette, L("Tray.MonitorUnderCursor"), UseCursorMonitorSelection ? L("Tray.DisplaySelected") : string.Empty)
         {
             Active = _displaySelectionMode == DisplaySelectionMode.MonitorUnderCursor,
+            Compact = true,
             Width = rowWidth
         };
         cursorRow.ActionRequested += (_, _) =>
         {
             _displaySelectionMode = DisplaySelectionMode.MonitorUnderCursor;
-            _useCursorMonitorSelection = true;
             _lockedScreen = null;
             InvalidateMonitorCaches();
             _monitorLayoutDirty = true;
             SaveSettings();
+            PopulateDisplayOptionsHost();
             UpdateTrayPopupState();
             RefreshDisplaySettingsUi();
             ApplyTransformCurrentPoint();
@@ -151,12 +144,12 @@ internal sealed partial class TrayContext
         var allRow = new TrayMenuRow(palette, L("Tray.AllDisplays"), allDisplaysSelected ? L("Tray.DisplaySelected") : string.Empty)
         {
             Active = allDisplaysSelected,
+            Compact = true,
             Width = rowWidth
         };
         allRow.ActionRequested += (_, _) =>
         {
             _displaySelectionMode = DisplaySelectionMode.AllDisplays;
-            _useCursorMonitorSelection = false;
             foreach (Screen screen in screens)
             {
                 _selectedMonitorDeviceNames.Add(screen.DeviceName);
@@ -165,6 +158,7 @@ internal sealed partial class TrayContext
             InvalidateMonitorCaches();
             _monitorLayoutDirty = true;
             SaveSettings();
+            PopulateDisplayOptionsHost();
             UpdateTrayPopupState();
             RefreshDisplaySettingsUi();
             ApplyTransformCurrentPoint();
@@ -181,6 +175,7 @@ internal sealed partial class TrayContext
             var screenRow = new TrayMenuRow(palette, label, selected ? L("Tray.DisplayIncluded") : string.Empty)
             {
                 Active = _displaySelectionMode == DisplaySelectionMode.CustomSelection && _selectedMonitorDeviceNames.Contains(screen.DeviceName),
+                Compact = true,
                 Width = rowWidth
             };
             string deviceName = screen.DeviceName;
@@ -189,7 +184,6 @@ internal sealed partial class TrayContext
             index++;
         }
         _displayOptionsHost.ResumeLayout(performLayout: true);
-        _trayPopup?.RefreshAnchoredLayout(_lastTrayPopupAnchor == Point.Empty ? Cursor.Position : _lastTrayPopupAnchor);
     }
 
     private void ToggleScreenSelection(string deviceName)
@@ -201,7 +195,6 @@ internal sealed partial class TrayContext
     {
         ResetExitConfirmation();
         _displaySelectionMode = DisplaySelectionMode.CustomSelection;
-        _useCursorMonitorSelection = false;
         if (included)
         {
             _selectedMonitorDeviceNames.Add(deviceName);
@@ -219,6 +212,7 @@ internal sealed partial class TrayContext
         InvalidateMonitorCaches();
         _monitorLayoutDirty = true;
         SaveSettings();
+        PopulateDisplayOptionsHost();
         UpdateTrayPopupState();
         RefreshDisplaySettingsUi();
         ApplyTransformCurrentPoint();
@@ -237,13 +231,11 @@ internal sealed partial class TrayContext
         {
             case DisplaySelectionMode.MonitorUnderCursor:
                 _displaySelectionMode = DisplaySelectionMode.MonitorUnderCursor;
-                _useCursorMonitorSelection = true;
                 _lockedScreen = null;
                 break;
 
             case DisplaySelectionMode.AllDisplays:
                 _displaySelectionMode = DisplaySelectionMode.AllDisplays;
-                _useCursorMonitorSelection = false;
                 foreach (Screen screen in GetOrderedScreens())
                 {
                     _selectedMonitorDeviceNames.Add(screen.DeviceName);
@@ -252,7 +244,6 @@ internal sealed partial class TrayContext
 
             case DisplaySelectionMode.CustomSelection:
                 _displaySelectionMode = DisplaySelectionMode.CustomSelection;
-                _useCursorMonitorSelection = false;
                 EnsureSelectedMonitorsValid();
                 if (_selectedMonitorDeviceNames.Count == 0)
                 {
@@ -269,21 +260,6 @@ internal sealed partial class TrayContext
         RefreshMenuAndTrayUi(rebuildPopup: true);
         RefreshDisplaySettingsUi();
         ApplyTransformCurrentPoint();
-    }
-
-    private string GetDisplaySelectionSummary()
-    {
-        if (_displaySelectionMode == DisplaySelectionMode.MonitorUnderCursor)
-        {
-            return L("Tray.DisplaySummaryCursor");
-        }
-
-        if (_displaySelectionMode == DisplaySelectionMode.AllDisplays)
-        {
-            return L("Tray.DisplaySummaryAll");
-        }
-
-        return string.Format(L("Tray.DisplaySummaryCount"), _selectedMonitorDeviceNames.Count);
     }
 
     private List<Screen> GetOrderedScreens()
@@ -382,18 +358,5 @@ internal sealed partial class TrayContext
 
         _cachedSelectedScreens = chosenScreens;
         return _cachedSelectedScreens;
-    }
-
-    private static Point GetMonitorRelativePoint(Point sourcePoint, Rectangle sourceBounds, Rectangle targetBounds)
-    {
-        double normX = sourceBounds.Width <= 1 ? 0.5 : (sourcePoint.X - sourceBounds.Left) / (double)sourceBounds.Width;
-        double normY = sourceBounds.Height <= 1 ? 0.5 : (sourcePoint.Y - sourceBounds.Top) / (double)sourceBounds.Height;
-
-        normX = Math.Clamp(normX, 0.0, 1.0);
-        normY = Math.Clamp(normY, 0.0, 1.0);
-
-        int x = targetBounds.Left + (int)Math.Round(normX * targetBounds.Width);
-        int y = targetBounds.Top + (int)Math.Round(normY * targetBounds.Height);
-        return new Point(x, y);
     }
 }

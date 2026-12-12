@@ -73,8 +73,9 @@ internal static class TrayLayoutChecks
                 bool representative = language == "English" && dark && scale == 1f || language == "Danish" && !dark && scale == 2.25f;
                 Arrange(roomy);
                 Size originalSize = popup.Size;
-                var originalRows = Descendants(popup).Where(IsAction).ToDictionary(control => control,
-                    control => (control.Size, FontSizes: control.Controls.OfType<Label>().Select(label => label.Font.SizeInPoints).ToArray()));
+                var originalRows = Descendants(popup).Where(IsAction).Select(control =>
+                    (control.Size, FontSizes: control.Controls.OfType<Label>().Select(label => label.Font.SizeInPoints).ToArray())).ToArray();
+                var metrics = (System.Collections.IDictionary)popup.GetType().GetField("_contentMetrics", Instance)!.GetValue(popup)!;
                 if (representative) Capture("roomy");
                 foreach (Size size in new[] { new Size(800, 560), new Size(1024, 728), new Size(1280, 680) })
                 {
@@ -105,16 +106,24 @@ internal static class TrayLayoutChecks
                     Arrange(area);
                     Check(Get<Control>("_displayOptionsHost").Visible, "display choices expanded", variant);
                     Verify(area, "display choices expanded");
+                    Control[] oldChoices = Descendants(Get<Control>("_displayOptionsHost")).ToArray();
+                    Call("UpdateTrayPopupState");
+                    Check(oldChoices.Length > 0 && oldChoices.SequenceEqual(Descendants(Get<Control>("_displayOptionsHost"))),
+                        "unrelated tray updates reuse the display controls", variant);
                     Call("PopulateDisplayOptionsHost");
+                    Check(oldChoices.All(choice => choice.IsDisposed && !metrics.Contains(choice)),
+                        "display refresh releases previous controls and layout metrics", variant);
                     Arrange(area);
                     Verify(area, "display choices rebuilt while compact");
                     Call("ToggleDisplayOptions");
                     Arrange(area);
                     Verify(area, "display choices collapsed");
                     Arrange(roomy);
-                    Check(popup.Size == originalSize && originalRows.All(entry =>
-                        entry.Key.Size == entry.Value.Size && entry.Key.Controls.OfType<Label>()
-                            .Select(label => label.Font.SizeInPoints).SequenceEqual(entry.Value.FontSizes)),
+                    Control[] restoredRows = Descendants(popup).Where(IsAction).ToArray();
+                    Check(popup.Size == originalSize && restoredRows.Length == originalRows.Length &&
+                        restoredRows.Zip(originalRows).All(pair => pair.First.Size == pair.Second.Size &&
+                            pair.First.Controls.OfType<Label>().Select(label => label.Font.SizeInPoints)
+                                .SequenceEqual(pair.Second.FontSizes)),
                         "a larger work area restores original tray and text dimensions", variant);
                 }
                 Check((float)fontScale.GetValue(null)! == scale, "fitting leaves global UI text scale unchanged", variant);

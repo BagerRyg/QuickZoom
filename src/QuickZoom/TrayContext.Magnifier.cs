@@ -241,6 +241,7 @@ internal sealed partial class TrayContext
         public Func<IntPtr, bool> Destroy = DestroyWindow;
     }
 
+    private Func<bool> _initializeMagnification = MagInitialize;
     private Func<bool> _uninitializeMagnification = MagUninitialize;
 
     private sealed class MonitorMagnifierWindow : IDisposable
@@ -756,7 +757,7 @@ internal sealed partial class TrayContext
         if (active && _runtimeStopped) return;
         if (active && !_magActive)
         {
-            _magActive = MagInitialize();
+            _magActive = _initializeMagnification();
             if (!_magActive)
             {
                 if (!_magInitializationFailureLogged)
@@ -1133,7 +1134,7 @@ internal sealed partial class TrayContext
             Point anchorPoint;
             if (selectedScreens.Count == 1)
             {
-                if (_useCursorMonitorSelection ||
+                if (UseCursorMonitorSelection ||
                     string.Equals(screen.DeviceName, cursorScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
                 {
                     anchorPoint = new Point(pt.X, pt.Y);

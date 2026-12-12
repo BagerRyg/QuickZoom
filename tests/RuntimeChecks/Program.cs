@@ -60,6 +60,11 @@ internal static class RuntimeChecks
         }
         string root = Path.GetFullPath(args[0]);
         Directory.CreateDirectory(root);
+        if (args.Contains("--input-only"))
+        {
+            InputReleaseChecks.Run(Assembly.Load("QuickZoom"), root);
+            return;
+        }
         if (args.Contains("--release-only"))
         {
             RunReleaseChecks(Assembly.Load("QuickZoom"), root);
@@ -76,7 +81,6 @@ internal static class RuntimeChecks
         // Redirect every possible write before exercising the normal loader. The
         // screenshot constructor never starts the engine, tray, or input hooks.
         Set("_settingsPath", path);
-        Set("_legacySettingsPath", path);
         Set("_screenshotMode", false);
         Set("_runtimeStopped", true); // suppress error dialogs in this headless test
         try
@@ -108,11 +112,9 @@ internal static class RuntimeChecks
 
             string absentParent = Path.Combine(root, Guid.NewGuid().ToString("N"));
             Set("_settingsPath", Path.Combine(absentParent, "settings.json"));
-            Set("_legacySettingsPath", Path.Combine(absentParent, "settings.json"));
             Call("LoadSettings");
             Check(!Directory.Exists(absentParent), "loading missing preferences does not create directories");
             Set("_settingsPath", path);
-            Set("_legacySettingsPath", path);
 
             foreach (string invalid in new[] { "{", "null", "[]" })
             {

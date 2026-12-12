@@ -18,7 +18,6 @@ internal static class ReliabilityChecks
         object? Call(string name, params object?[] values) => type.GetMethod(name, Instance)!.Invoke(context, values);
         string path = Path.Combine(root, "reliability.json");
         Set("_settingsPath", path);
-        Set("_legacySettingsPath", path);
         Set("_runtimeStopped", true);
         Set("_screenshotMode", false);
         try

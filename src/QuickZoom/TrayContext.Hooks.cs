@@ -1,6 +1,5 @@
 using System;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -16,7 +15,11 @@ internal sealed partial class TrayContext
     private const int WM_RBUTTONUP = 0x0205;
     private const int WM_MOUSEWHEEL = 0x020A;
     private const int WM_MBUTTONDOWN = 0x0207;
+    private const int WM_MBUTTONUP = 0x0208;
     private const int WM_XBUTTONDOWN = 0x020B;
+    private const int WM_XBUTTONUP = 0x020C;
+    private const uint MOUSEEVENTF_XDOWN = 0x0080;
+    private const uint MOUSEEVENTF_XUP = 0x0100;
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_KEYUP = 0x0101;
@@ -29,7 +32,13 @@ internal sealed partial class TrayContext
     private static readonly IntPtr ShortcutReplayExtraInfo = new(unchecked((long)0x515A535550505245UL));
     private readonly HashSet<int> _pressedEnableKeys = new();
     private readonly HashSet<int> _pressedControlKeys = new();
-    private Func<Array, uint>? _keyboardInputSender = null;
+    private Func<Array, uint>? _shortcutInputSender = null;
+    private Func<Keys, bool>? _captureSideButton;
+    private Keys _heldActivationButton;
+    private bool _activationButtonUsed;
+    private int? _pendingZoomPercent;
+    private bool _pendingInvertToggle;
+    private bool _magnifierUpdatePosted;
 
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -49,8 +58,8 @@ internal sealed partial class TrayContext
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint cInputs, INPUT[] pInputs, int cbSize);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-    private static extern IntPtr GetModuleHandle(string lpModuleName);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -122,10 +131,7 @@ internal sealed partial class TrayContext
     private void InstallHook()
     {
         _proc = HookCallback;
-        using var curProcess = Process.GetCurrentProcess();
-        using var curModule = curProcess.MainModule!;
-
-        _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(curModule.ModuleName!), 0);
+        _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
         if (_hook == IntPtr.Zero)
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), L("Error.MouseHookFailed"));
@@ -135,10 +141,7 @@ internal sealed partial class TrayContext
     private void InstallKeyboardHook()
     {
         _kbdProc = KeyboardHookCallback;
-        using var curProcess = Process.GetCurrentProcess();
-        using var curModule = curProcess.MainModule!;
-
-        _kbdHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbdProc, GetModuleHandle(curModule.ModuleName!), 0);
+        _kbdHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbdProc, GetModuleHandle(null), 0);
         if (_kbdHook == IntPtr.Zero)
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), L("Error.KeyboardHookFailed"));
@@ -160,6 +163,7 @@ internal sealed partial class TrayContext
             _zoomModeMouseChordTriggered = false;
             _suppressLeftMouseButtonUp = false;
             _suppressRightMouseButtonUp = false;
+            ResetMouseActivation();
             ErrorLog.WriteThrottled("MouseHook", ex);
             return CallNextHookEx(_hook, nCode, wParam, lParam);
         }
@@ -167,29 +171,36 @@ internal sealed partial class TrayContext
 
     private IntPtr HookCallbackCore(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        ObserveTrackingPointer(nCode, wParam, lParam);
-        if (nCode >= 0 && wParam.ToInt32() == WM_MOUSEMOVE && _wiggleSpotlightEnabled)
-        {
-            MSLLHOOKSTRUCT movement = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            RecordCursorMovementForSpotlight(new Point(movement.pt.X, movement.pt.Y));
-        }
-
         if (nCode >= 0)
         {
             int message = wParam.ToInt32();
+            var data = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            if (data.dwExtraInfo == ShortcutReplayExtraInfo)
+                return CallNextHookEx(_hook, nCode, wParam, lParam);
+            Point point = new(data.pt.X, data.pt.Y);
+            ObserveTrackingPointer(message, point);
+            if (message == WM_MOUSEMOVE && _wiggleSpotlightEnabled)
+            {
+                RecordCursorMovementForSpotlight(point);
+            }
 
             if (TryHandleZoomModeMouseChord(message))
             {
                 return (IntPtr)1;
             }
 
-            if (_invertEnabled &&
-                MouseShortcutsAllowed() &&
-                (message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN) &&
-                MatchesInvertMouseTrigger(Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam), message))
+            if (message is WM_XBUTTONDOWN or WM_XBUTTONUP &&
+                HandleSideButton(SideButtonFromData(data.mouseData), message == WM_XBUTTONDOWN))
+                return (IntPtr)1;
+
+            if (message == WM_MBUTTONUP && _suppressedShortcutKeyUps.Remove((int)Keys.MButton))
+                return (IntPtr)1;
+
+            if (message == WM_MBUTTONDOWN && _invertEnabled && MouseShortcutsAllowed() && _enableKeyPressed)
             {
                 MarkEnableKeyUsedByQuickZoom();
-                ToggleInvertColors();
+                if (_suppressedShortcutKeyUps.Add((int)Keys.MButton))
+                    QueueMagnifierUpdate(invert: true);
                 return (IntPtr)1;
             }
 
@@ -197,7 +208,6 @@ internal sealed partial class TrayContext
             {
                 if (_enabled && _enableKeyPressed && MouseShortcutsAllowed())
                 {
-                    var data = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
                     int wheelDelta = (short)((data.mouseData >> 16) & 0xFFFF);
                     _wheelDeltaRemainder += wheelDelta;
                     int detents = _wheelDeltaRemainder / 120;
@@ -205,7 +215,7 @@ internal sealed partial class TrayContext
                     detents = Math.Max(-3, Math.Min(3, detents));
 
                     MarkEnableKeyUsedByQuickZoom();
-                    HandleZoomDetents(detents);
+                    QueueMagnifierUpdate(detents);
                     return (IntPtr)1;
                 }
 
@@ -268,6 +278,9 @@ internal sealed partial class TrayContext
 
         if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
         {
+            if (_captureSideButton != null && IsQuickZoomForeground())
+                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+
             if (IsControlKey(vk))
             {
                 _pressedControlKeys.Add(vk);
@@ -378,7 +391,7 @@ internal sealed partial class TrayContext
                 if (!_invertKeyPressed)
                 {
                     _invertKeyPressed = true;
-                    ToggleInvertColors();
+                    QueueMagnifierUpdate(invert: true);
                 }
 
                 MarkEnableKeyUsedByQuickZoom();
@@ -415,7 +428,7 @@ internal sealed partial class TrayContext
                 {
                     MarkEnableKeyUsedByQuickZoom();
                     _suppressedShortcutKeyUps.Add(vk);
-                    HandleZoomDetents(+1);
+                    QueueMagnifierUpdate(+1);
                     return (IntPtr)1;
                 }
 
@@ -423,7 +436,7 @@ internal sealed partial class TrayContext
                 {
                     MarkEnableKeyUsedByQuickZoom();
                     _suppressedShortcutKeyUps.Add(vk);
-                    HandleZoomDetents(-1);
+                    QueueMagnifierUpdate(-1);
                     return (IntPtr)1;
                 }
             }
@@ -549,6 +562,7 @@ internal sealed partial class TrayContext
 
     private void MarkEnableKeyUsedByQuickZoom()
     {
+        if (_heldActivationButton != Keys.None) _activationButtonUsed = true;
         if (_enableKeyDownSuppressed)
         {
             _enableKeyUsedByQuickZoom = true;
@@ -567,6 +581,9 @@ internal sealed partial class TrayContext
 
     private void ResetTrackedModifierKeys()
     {
+        ResetMouseActivation();
+        _pendingZoomPercent = null;
+        _pendingInvertToggle = false;
         _pressedEnableKeys.Clear();
         _pressedControlKeys.Clear();
         _enableKeyPressed = false;
@@ -581,7 +598,7 @@ internal sealed partial class TrayContext
             return false;
         }
 
-        uint sent = SendKeyboardInputs(CreateKeyboardInput(
+        uint sent = SendShortcutInputs(CreateKeyboardInput(
             _suppressedEnableVirtualKey,
             _suppressedEnableScanCode,
             _suppressedEnableExtended,
@@ -601,7 +618,7 @@ internal sealed partial class TrayContext
             return false;
         }
 
-        uint sent = SendKeyboardInputs(
+        uint sent = SendShortcutInputs(
             CreateKeyboardInput(
                 _suppressedEnableVirtualKey,
                 _suppressedEnableScanCode,
@@ -627,7 +644,7 @@ internal sealed partial class TrayContext
             return false;
         }
 
-        uint sent = SendKeyboardInputs(
+        uint sent = SendShortcutInputs(
             CreateKeyboardInput(
                 _suppressedEnableVirtualKey,
                 _suppressedEnableScanCode,
@@ -666,10 +683,10 @@ internal sealed partial class TrayContext
         };
     }
 
-    private uint SendKeyboardInputs(params INPUT[] inputs)
+    private uint SendShortcutInputs(params INPUT[] inputs)
     {
-        uint sent = _keyboardInputSender != null
-            ? _keyboardInputSender(inputs)
+        uint sent = _shortcutInputSender != null
+            ? _shortcutInputSender(inputs)
             : SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
         if (sent == inputs.Length)
         {
@@ -678,7 +695,7 @@ internal sealed partial class TrayContext
 
         ErrorLog.WriteThrottled(
             "ShortcutSuppression.SendInput",
-            new Win32Exception(Marshal.GetLastWin32Error(), "Could not replay a non-QuickZoom keyboard shortcut."));
+            new Win32Exception(Marshal.GetLastWin32Error(), "Could not replay a non-QuickZoom input."));
         return sent;
     }
 
@@ -690,8 +707,8 @@ internal sealed partial class TrayContext
             return false;
         }
 
-        GetWindowThreadProcessId(foreground, out uint processId);
-        return processId == Environment.ProcessId;
+        return GetWindowThreadProcessId(foreground, out uint processId) != 0 &&
+               processId == Environment.ProcessId;
     }
 
     private bool IsInvertKeyMatch(int vk)
@@ -704,15 +721,70 @@ internal sealed partial class TrayContext
         return vk == (int)_followCursorKey;
     }
 
-    private bool MatchesInvertMouseTrigger(MSLLHOOKSTRUCT data, int message)
+    internal static Keys SideButtonFromData(int data) => (data >> 16) switch
     {
-        if (!_enableKeyPressed)
+        1 => Keys.XButton1,
+        2 => Keys.XButton2,
+        _ => Keys.None
+    };
+
+    private bool HandleSideButton(Keys button, bool down)
+    {
+        if (button == Keys.None) return false;
+        if (!down)
         {
-            return false;
+            if (_heldActivationButton != button) return _suppressedShortcutKeyUps.Remove((int)button);
+
+            // Delay Back/Forward until release so a zoom gesture never navigates.
+            bool used = _activationButtonUsed;
+            ResetMouseActivation();
+            if (used) return true;
+            uint id = button == Keys.XButton1 ? 1u : 2u;
+            // If only the down event was sent, let the physical up balance it.
+            return SendShortcutInputs(MouseInput(MOUSEEVENTF_XDOWN, id), MouseInput(MOUSEEVENTF_XUP, id)) != 1;
         }
 
-        return message == WM_MBUTTONDOWN;
+        if (_heldActivationButton == button || _suppressedShortcutKeyUps.Contains((int)button)) return true;
+        if (_captureSideButton?.Invoke(button) == true)
+        {
+            _suppressedShortcutKeyUps.Add((int)button);
+            return true;
+        }
+
+        if (button == _enableKey)
+        {
+            _heldActivationButton = button;
+            _activationButtonUsed = false;
+            _enableKeyPressed = true;
+            return true;
+        }
+
+        if (!_enableKeyPressed || !MouseShortcutsAllowed()) return false;
+        bool invert = _invertEnabled && button == _invertKey;
+        if (!invert && button != _followCursorKey) return false;
+        _suppressedShortcutKeyUps.Add((int)button);
+        MarkEnableKeyUsedByQuickZoom();
+        if (invert) QueueMagnifierUpdate(invert: true);
+        else SetFollowCursor(!_followCursor);
+        return true;
     }
+
+    private void ResetMouseActivation()
+    {
+        if (_heldActivationButton == Keys.None) return;
+        _heldActivationButton = Keys.None;
+        _activationButtonUsed = false;
+        _enableKeyPressed = false;
+        _wheelDeltaRemainder = 0;
+    }
+
+    private static INPUT MouseInput(uint flags, uint id) => new()
+    {
+        data = new INPUTUNION
+        {
+            mouse = new MOUSEINPUT { dwFlags = flags, mouseData = id, dwExtraInfo = ShortcutReplayExtraInfo }
+        }
+    };
 
     private bool TryHandleZoomModeMouseChord(int message)
     {
@@ -784,45 +856,66 @@ internal sealed partial class TrayContext
         return suppress;
     }
 
-    private void ToggleInvertColors()
+    // Hooks and the dispatcher share a thread. Always post, even on that thread:
+    // magnifier startup, teardown and cursor restoration must run after the hook returns.
+    private void QueueMagnifierUpdate(int detents = 0, bool invert = false)
     {
-        ResetExitConfirmation();
-        _invertColors = !_invertColors;
-
-        if (!_invertColors && _zoomPercent <= 100 && _autoDisableAt100)
+        if (detents != 0)
         {
-            DisableMagAndReset();
+            int start = _pendingZoomPercent ?? (_animTimer?.Enabled == true ? _animTargetPercent : _zoomPercent);
+            _pendingZoomPercent = Math.Clamp(start + detents * _stepPercent, MinPercent, _maxPercent);
         }
-        else
-        {
-            ApplyTransformCurrentPoint();
-        }
+        _pendingInvertToggle ^= invert;
+        if (_magnifierUpdatePosted || _runtimeStopped || (!_pendingZoomPercent.HasValue && !_pendingInvertToggle))
+            return;
 
-        SaveSettings();
-        RefreshMenuAndTrayUi();
+        _magnifierUpdatePosted = true;
+        try { _uiInvoker.BeginInvoke((MethodInvoker)ApplyPendingMagnifierUpdate); }
+        catch
+        {
+            _magnifierUpdatePosted = false;
+            _pendingZoomPercent = null;
+            _pendingInvertToggle = false;
+            throw;
+        }
     }
 
-    private void HandleZoomDetents(int detents)
+    private void ApplyPendingMagnifierUpdate()
     {
-        if (detents == 0)
+        int? target = _enabled ? _pendingZoomPercent : null;
+        bool invert = _invertEnabled && _pendingInvertToggle;
+        _pendingZoomPercent = null;
+        _pendingInvertToggle = false;
+        try
         {
-            return;
-        }
+            if (_runtimeStopped || (!target.HasValue && !invert)) return;
+            ResetExitConfirmation();
+            if (invert) _invertColors = !_invertColors;
+            if (target.HasValue) ApplyZoomTarget(Math.Min(target.Value, _maxPercent), invert);
+            else ApplyTransformCurrentPoint();
 
-        ResetExitConfirmation();
-
-        bool animateZoom = _smoothZoom && AccessibilityPreferences.AnimationsEnabled;
-        int basePercent = animateZoom ? _animTargetPercent : _zoomPercent;
-        int newTarget = Math.Clamp(basePercent + (detents * _stepPercent), MinPercent, _maxPercent);
-
-        if (animateZoom)
-        {
-            // Avoid perceived delay when stepping up from 100% with smooth animation.
-            if (_zoomPercent <= 100 && newTarget > 100)
+            if (invert)
             {
-                _zoomPercent = 101;
-                ApplyTransformCurrentPoint();
+                SaveSettings();
+                RefreshMenuAndTrayUi();
             }
+        }
+        catch (Exception ex) { ErrorLog.WriteThrottled("Magnification.Shortcut", ex); }
+        finally
+        {
+            // Native calls can pump messages. Drain any new input in a later pass.
+            _magnifierUpdatePosted = false;
+            if (_pendingZoomPercent.HasValue || _pendingInvertToggle) QueueMagnifierUpdate();
+        }
+    }
+
+    private void ApplyZoomTarget(int newTarget, bool invertChanged)
+    {
+        if (_smoothZoom && AccessibilityPreferences.AnimationsEnabled && newTarget != _zoomPercent)
+        {
+            bool starting = _zoomPercent <= 100 && newTarget > 100;
+            if (starting) _zoomPercent = 101;
+            if (starting || invertChanged) ApplyTransformCurrentPoint();
 
             if (GetCursorPos(out var animPt))
             {
@@ -841,6 +934,7 @@ internal sealed partial class TrayContext
         }
         else
         {
+            _animTimer?.Stop();
             _animAnchorValid = false;
             _zoomPercent = newTarget;
             _animTargetPercent = _zoomPercent;

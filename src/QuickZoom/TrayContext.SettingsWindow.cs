@@ -133,6 +133,13 @@ internal sealed partial class TrayContext
             _settingsWindow = null;
             _selectSettingsPageAction = null;
             _displaySelectionSettingsSection = null;
+            _settingsZoomModeButtons = [];
+            _settingsZoomModeSection = null;
+            _settingsLensSizeRow = _settingsLensShapeRow = null;
+            _settingsDockPositionRow = _settingsDockSizeRow = null;
+            _settingsTrackingDropdown = null;
+            _settingsTrackingRow = null;
+            _settingsPauseFollowingToggle = null;
         };
 
         _selectSettingsPageAction = page =>
@@ -964,17 +971,15 @@ internal sealed partial class TrayContext
             KeyBadgeLabel(_enableKey),
             () =>
             {
-                Keys? key = PromptForKey(_enableKey, L("Settings.EnableKeyDialogTitle"), L("Settings.EnableKeyDialogBody"));
+                Keys? key = PromptForKey(ShortcutKeyRole.Enable, L("Settings.EnableKeyDialogTitle"), L("Settings.EnableKeyDialogBody"));
                 if (key == null)
                 {
                     return null;
                 }
 
                 _enableKey = key.Value;
-                _enableKeyPressed = false;
                 ResetTrackedModifierKeys();
                 ResetEnableKeySuppressionState();
-                _suppressedShortcutKeyUps.Clear();
                 SaveSettings();
                 RefreshMenuAndTrayUi(rebuildPopup: true);
                 UpdateShortcutValidationRows();
@@ -992,7 +997,7 @@ internal sealed partial class TrayContext
             KeyBadgeLabel(_invertKey),
             () =>
             {
-                Keys? key = PromptForKey(_invertKey, L("Settings.InvertKeyDialogTitle"), L("Settings.InvertKeyDialogBody"));
+                Keys? key = PromptForKey(ShortcutKeyRole.Invert, L("Settings.InvertKeyDialogTitle"), L("Settings.InvertKeyDialogBody"));
                 if (key == null)
                 {
                     return null;
@@ -1017,7 +1022,7 @@ internal sealed partial class TrayContext
             KeyBadgeLabel(_followCursorKey),
             () =>
             {
-                Keys? key = PromptForKey(_followCursorKey, L("Settings.FollowCursorHotkeyDialogTitle"), L("Settings.FollowCursorHotkeyDialogBody"));
+                Keys? key = PromptForKey(ShortcutKeyRole.FollowCursor, L("Settings.FollowCursorHotkeyDialogTitle"), L("Settings.FollowCursorHotkeyDialogBody"));
                 if (key == null)
                 {
                     return null;
@@ -1176,7 +1181,7 @@ internal sealed partial class TrayContext
                 string installPath = InstalledAppService.GetCurrentInstalledExecutablePath() ?? notInstalled;
                 StartupTaskInfo startupTaskInfo = StartupTaskService.GetStatusInfo(forceRefresh: true);
                 StartupTaskStatus startupTaskStatus = startupTaskInfo.Status;
-                string startupStatus = StartupTaskService.GetStatusLabel(language);
+                string startupStatus = StartupTaskService.FormatStatusLabel(startupTaskStatus, language);
                 return (installPath, startupStatus, startupTaskStatus);
             });
         }
@@ -1929,9 +1934,9 @@ internal sealed partial class TrayContext
         row.SetStatus(validation.Text, color);
     }
 
-    private ShortcutValidation GetShortcutValidation(ShortcutKeyRole role)
+    private ShortcutValidation GetShortcutValidation(ShortcutKeyRole role, Keys? candidate = null)
     {
-        Keys key = GetShortcutKey(role);
+        Keys key = candidate ?? GetShortcutKey(role);
         if (!IsSupportedShortcutKey(key))
         {
             return new ShortcutValidation(ShortcutValidationLevel.Error, L("Settings.ShortcutErrorUnsupported"));
@@ -1977,18 +1982,14 @@ internal sealed partial class TrayContext
         return string.Join(", ", conflicts);
     }
 
-    private static string ShortcutKeyConflictId(Keys key)
+    internal static Keys ShortcutKeyConflictId(Keys key) => key switch
     {
-        return key switch
-        {
-            Keys.ControlKey or Keys.LControlKey or Keys.RControlKey => "Ctrl",
-            Keys.Menu or Keys.LMenu or Keys.RMenu => "Alt",
-            Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey => "Shift",
-            Keys.LWin or Keys.RWin => "Win",
-            (Keys)FnVirtualKey => "Fn",
-            _ => ((int)key).ToString(System.Globalization.CultureInfo.InvariantCulture)
-        };
-    }
+        Keys.LControlKey or Keys.RControlKey => Keys.ControlKey,
+        Keys.LMenu or Keys.RMenu => Keys.Menu,
+        Keys.LShiftKey or Keys.RShiftKey => Keys.ShiftKey,
+        Keys.RWin => Keys.LWin,
+        _ => key
+    };
 
     private string GetShortcutRoleLabel(ShortcutKeyRole role) => role switch
     {
@@ -1997,19 +1998,11 @@ internal sealed partial class TrayContext
         _ => L("Settings.EnableKey")
     };
 
-    private static bool IsSupportedShortcutKey(Keys key)
-    {
-        if (key == (Keys)FnVirtualKey)
-        {
-            return true;
-        }
-
-        return key != Keys.None &&
-               key != Keys.KeyCode &&
-               key != Keys.Modifiers &&
-               key != Keys.ProcessKey &&
-               key != Keys.Packet;
-    }
+    // Primary clicks, wheel click, mode cycling and zoom steps already have fixed roles.
+    internal static bool IsSupportedShortcutKey(Keys key) =>
+        key is Keys.XButton1 or Keys.XButton2 or (Keys)FnVirtualKey ||
+        (int)key > (int)Keys.XButton2 && (int)key <= 0xFF && Enum.IsDefined(key) &&
+        key is not (Keys.ProcessKey or Keys.Packet or Keys.Z or Keys.Oemplus or Keys.OemMinus or Keys.Add or Keys.Subtract);
 
     private static bool IsNotRecommendedEnableKey(Keys key)
     {
@@ -2024,7 +2017,7 @@ internal sealed partial class TrayContext
 
     private static bool IsRecommendedShortcutKey(Keys key)
     {
-        if (key is Keys.ControlKey or Keys.LControlKey or Keys.RControlKey ||
+        if (key is Keys.XButton1 or Keys.XButton2 or Keys.ControlKey or Keys.LControlKey or Keys.RControlKey ||
             key is Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey ||
             key is Keys.Menu or Keys.LMenu ||
             key is Keys.LWin or Keys.RWin ||
@@ -2146,35 +2139,6 @@ internal sealed partial class TrayContext
         L("Settings.DisplayModeCustom")
     ];
 
-    private string[] BuildZoomModeItems() =>
-    [
-        L("Settings.ZoomModeFullscreen"),
-        L("Settings.ZoomModeLens"),
-        L("Settings.ZoomModeDocked")
-    ];
-
-    private string ZoomModeLabel(ZoomMode mode) => mode switch
-    {
-        ZoomMode.Lens => L("Settings.ZoomModeLens"),
-        ZoomMode.Docked => L("Settings.ZoomModeDocked"),
-        _ => L("Settings.ZoomModeFullscreen")
-    };
-
-    private ZoomMode ParseZoomMode(string value)
-    {
-        if (string.Equals(value, L("Settings.ZoomModeLens"), StringComparison.Ordinal))
-        {
-            return ZoomMode.Lens;
-        }
-
-        if (string.Equals(value, L("Settings.ZoomModeDocked"), StringComparison.Ordinal))
-        {
-            return ZoomMode.Docked;
-        }
-
-        return ZoomMode.Fullscreen;
-    }
-
     private string[] BuildLensShapeItems() =>
     [
         L("Settings.LensShapeRectangle"),
@@ -2238,42 +2202,6 @@ internal sealed partial class TrayContext
         }
 
         return DockPosition.Top;
-    }
-
-    private string[] BuildTrackingSourceItems() =>
-    [
-        L("Settings.TrackingMouse"),
-        L("Settings.TrackingFocus"),
-        L("Settings.TrackingCaret"),
-        L("Settings.TrackingSelection")
-    ];
-
-    private string TrackingSourceLabel(TrackingSource source) => source switch
-    {
-        TrackingSource.KeyboardFocus => L("Settings.TrackingFocus"),
-        TrackingSource.TextCaret => L("Settings.TrackingCaret"),
-        TrackingSource.SelectedElement => L("Settings.TrackingSelection"),
-        _ => L("Settings.TrackingMouse")
-    };
-
-    private TrackingSource ParseTrackingSource(string value)
-    {
-        if (string.Equals(value, L("Settings.TrackingFocus"), StringComparison.Ordinal))
-        {
-            return TrackingSource.KeyboardFocus;
-        }
-
-        if (string.Equals(value, L("Settings.TrackingCaret"), StringComparison.Ordinal))
-        {
-            return TrackingSource.TextCaret;
-        }
-
-        if (string.Equals(value, L("Settings.TrackingSelection"), StringComparison.Ordinal))
-        {
-            return TrackingSource.SelectedElement;
-        }
-
-        return TrackingSource.MouseCursor;
     }
 
     private string DisplaySelectionModeLabel(DisplaySelectionMode mode) => mode switch
@@ -2540,11 +2468,6 @@ internal sealed partial class TrayContext
         if (_settingsWindow.InvokeRequired)
         {
             _settingsWindow.BeginInvoke((MethodInvoker)(() => RunGuarded("Settings.RefreshWindow.Invoke", () => RefreshSettingsWindow(page))));
-            return;
-        }
-
-        if (_settingsWindow == null || _settingsWindow.IsDisposed)
-        {
             return;
         }
 

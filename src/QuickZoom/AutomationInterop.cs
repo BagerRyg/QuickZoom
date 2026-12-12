@@ -61,7 +61,8 @@ internal static class AutomationInterop
         void ExpandToEnclosingUnit(int unit);
         void _VtblGap2_3();
         [return: MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_R8)] double[] GetBoundingRectangles();
-        void _VtblGap3_4();
+        void _VtblGap3_3();
+        int MoveEndpointByUnit(int endpoint, int unit, int count);
         void MoveEndpointByRange(int endpoint, ITextRange other, int otherEndpoint);
     }
 }

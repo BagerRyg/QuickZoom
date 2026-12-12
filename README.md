@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BagerRyg/QuickZoom/releases/latest"><img src="https://img.shields.io/badge/version-3.3.54-6ee08f?style=for-the-badge" alt="Version 3.3.54"></a>
+  <a href="https://github.com/BagerRyg/QuickZoom/releases/latest"><img src="https://img.shields.io/badge/version-3.4.0-6ee08f?style=for-the-badge" alt="Version 3.4.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-64748b?style=for-the-badge" alt="Windows 10 and Windows 11 x64">
   <img src="https://img.shields.io/badge/runtime-.NET%2010-512bd4?style=for-the-badge" alt=".NET 10">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=for-the-badge" alt="GPLv3 license"></a>
@@ -26,7 +26,7 @@
   <a href="https://dev.ryg.dk/quickzoom/">Website</a>
 </p>
 
-QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.3.54 uses internal build 355.**
+QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.4.0 uses internal build 358.**
 
 ## Get started
 
@@ -112,11 +112,15 @@ Hold the activation key first, perform the action, then release it. These defaul
 
 Turn **Invert colours** On in the tray before using its shortcuts. The switch enables the feature; the shortcut toggles the effect. Turning the switch Off clears inversion. Magnification and inversion are separate controls.
 
-Mode switching cycles **Fullscreen → Docked → Lens**. Z is fixed; the activation, inversion, and pause/resume keys can be changed under **Shortcuts**. **Shortcut mode** selects Both, Keyboard only, or Mouse only; Mouse only still needs the keyboard activation key. Release the activation key before normal clicking to avoid the two-button gesture.
+Mode switching cycles **Fullscreen → Docked → Lens**. Z is fixed; the activation, inversion, and pause/resume keys can be changed under **Shortcuts**. **Shortcut mode** selects Both, Keyboard only, or Mouse only; Mouse only still needs an activation key or side button. Release the activation key before normal clicking to avoid the two-button gesture.
 
 If shortcuts also trigger another app's menus, try **Give QuickZoom shortcuts priority** or choose different keys. This setting applies generally, including Office; it preserves bare Windows-key actions, AltGr, and unrelated Windows shortcuts. Escape closes menus or Settings; it is not a global zoom-reset shortcut.
 
-When changing a shortcut key, press one new key. To cancel that key-capture dialog, click its **X**: pressing Escape there can assign Escape as the shortcut key.
+To zoom with a side button, open **Shortcuts → Activation key**, press **Mouse 4** (Back) or **Mouse 5** (Forward), then hold it while scrolling. A click without a QuickZoom action still performs normal navigation on release. The mouse must send standard Windows side-button events. Use **Both** or **Mouse only** for wheel zoom and side-button actions.
+
+You can also assign a side button to invert colours or pause/resume following. Hold the activation key first, then press the assigned button. Each binding must be unique. Left, right and middle clicks, Z and both sets of +/− keys keep their built-in actions.
+
+When changing a shortcut, press one key or side button. To cancel that key-capture dialog, click its **X**: pressing Escape there can assign Escape as the shortcut key.
 
 ## Settings reference
 
@@ -166,7 +170,7 @@ QuickZoom enlarges screen content; it is not a screen reader or OCR tool, and it
 
 ## Build from source
 
-Use Windows with the .NET SDK required by [`global.json`](global.json) (10.0.401 baseline) and PowerShell 7.6 or newer for release validation.
+Use Windows with the .NET SDK required by [`global.json`](global.json) (10.0.405 baseline) and PowerShell 7.6 or newer for release validation.
 
 ```powershell
 git clone https://github.com/BagerRyg/QuickZoom.git
@@ -187,7 +191,7 @@ The script increments the internal build number, runs release validation, and pu
 
 ## Translations
 
-The interface currently supports English (`en`), Danish (`da`), Swedish (`sv`), Norwegian (`no`), and Finnish (`fi`). Locale JSON files live in [`locales`](locales), are embedded in the app, and are also copied beside it when publishing.
+The interface currently supports English (`en`), Danish (`da`), Swedish (`sv`), Norwegian (`no`), and Finnish (`fi`). Locale JSON files live in [`locales`](locales), are embedded in the app, and are copied beside it only for multi-file builds.
 
 To add a language, copy `en.json`, translate its values while preserving keys and format placeholders, and update its `$LanguageTag`, `$NativeName`, `$FormattingCulture`, and `$TextDirection` metadata. Add the language to `UiLanguage` in [`UiText.cs`](src/QuickZoom/UiText.cs) and the file-code mapping in [`LocalizationManager.cs`](src/QuickZoom/LocalizationManager.cs). Run the release checks to validate locale parity and UI behaviour.
 

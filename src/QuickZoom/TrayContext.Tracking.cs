@@ -49,13 +49,11 @@ internal sealed partial class TrayContext
             _tracking.ObserveKeyboard((Keys)input.vkCode, Environment.TickCount64);
     }
 
-    private void ObserveTrackingPointer(int nCode, IntPtr wParam, IntPtr lParam)
+    private void ObserveTrackingPointer(int message, Point point)
     {
-        if (nCode < 0) return;
-        var input = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
         uint dpi = GetDpiForWindow(GetForegroundWindow());
         int threshold = Math.Max(6, (int)Math.Round(6 * dpi / 96.0));
-        _tracking.ObservePointer(new Point(input.pt.X, input.pt.Y), wParam.ToInt32(), Environment.TickCount64, threshold);
+        _tracking.ObservePointer(point, message, Environment.TickCount64, threshold);
     }
 
     private POINT ResolveActivityTracking(POINT fallback)
@@ -66,8 +64,11 @@ internal sealed partial class TrayContext
 
         long now = Environment.TickCount64;
         IntPtr foreground = GetForegroundWindow();
-        if (_trackingMode != TrackingMode.MouseOnly && _followCursor && !_screenshotMode)
-            _focusTracking?.Refresh(foreground, _tracking.SelectionDirection, now);
+        if (_tracking.WantsKeyboard && _followCursor && !_screenshotMode && !_runtimeStopped && foreground != IntPtr.Zero)
+        {
+            _focusTracking ??= new FocusTrackingWorker();
+            _focusTracking.Refresh(foreground, _tracking.SelectionDirection, now);
+        }
         Point point = _tracking.Resolve(mouse, foreground, _focusTracking?.Snapshot, now);
         _lastTrackingPoint = point;
         return new POINT { X = point.X, Y = point.Y };

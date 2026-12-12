@@ -12,6 +12,7 @@ internal static class TrackingChecks
         Type snapshotType = assembly.GetType("QuickZoom.TrackingSnapshot", true)!;
         object controller = Activator.CreateInstance(type, true)!;
         object? Call(string name, params object?[] values) => type.GetMethod(name, Instance)!.Invoke(controller, values);
+        bool WantsKeyboard() => (bool)type.GetProperty("WantsKeyboard", Instance)!.GetValue(controller)!;
         bool Active() => (bool)type.GetProperty("KeyboardActive", Instance)!.GetValue(controller)!;
         void Mode(int value) => type.GetProperty("Mode", Instance)!.SetValue(controller, Enum.ToObject(modeType, value));
         object Sample(long at, Rectangle? caret, Rectangle? focus = null, int app = 1) =>
@@ -20,8 +21,9 @@ internal static class TrackingChecks
             (Point)Call("Resolve", mouse, new IntPtr(app), sample, now)!;
         var mouse = new Point(100, 100);
         var caret = new Rectangle(500, 400, 2, 20);
-        Check(Resolve(mouse, 100) == mouse && !Active(), "automatic starts with the mouse");
+        Check(Resolve(mouse, 100) == mouse && !Active() && !WantsKeyboard(), "automatic starts with the mouse");
         Call("ObserveKeyboard", Keys.A, 200L);
+        Check(WantsKeyboard(), "typing requests fresh keyboard geometry");
         Point typed = Resolve(mouse, 220, Sample(210, caret));
         Check(Active() && typed == new Point(501, 410), "typing switches to a fresh caret");
         Check(Resolve(mouse, 9000) == typed && Active(), "reading pauses and missing providers keep the view still");
@@ -30,6 +32,7 @@ internal static class TrackingChecks
         Call("ObservePointer", new Point(111, 100), 0x200, 9020L, 6);
         Check(Resolve(new Point(111, 100), 9021, Sample(9020, caret)) == new Point(111, 100) && !Active(),
             "deliberate movement immediately restores mouse control");
+        Check(!WantsKeyboard(), "automatic mouse following stops requesting UI Automation samples");
         Call("ObserveKeyboard", Keys.Right, 9100L);
         Check(Resolve(mouse, 9110, Sample(9000, caret)) == new Point(111, 100) && !Active(),
             "pre-input snapshots cannot move the view");
@@ -50,8 +53,9 @@ internal static class TrackingChecks
         Call("Reset"); Mode(1);
         Resolve(mouse, 100);
         Call("ObserveKeyboard", Keys.A, 200L);
-        Check(Resolve(mouse, 220, Sample(210, caret)) == mouse && !Active(), "Mouse only ignores keyboard geometry");
+        Check(Resolve(mouse, 220, Sample(210, caret)) == mouse && !Active() && !WantsKeyboard(), "Mouse only ignores keyboard geometry");
         Call("Reset"); Mode(2);
+        Check(WantsKeyboard(), "keyboard mode requests geometry before typing");
         Resolve(mouse, 100);
         Resolve(mouse, 220, Sample(210, caret));
         Call("ObservePointer", new Point(900, 800), 0x200, 300L, 6);

@@ -31,7 +31,7 @@ internal sealed partial class TrayContext
         public int DisplaySelectionMode { get; set; } = (int)TrayContext.DisplaySelectionMode.AllDisplays;
         public int ShortcutInputMode { get; set; } = (int)TrayContext.ShortcutInputMode.Both;
         public int EnableKey { get; set; } = (int)Keys.Menu;
-        public int Language { get; set; } = (int)UiText.GetStartupLanguage();
+        public int Language { get; set; } = -1; // Missing or invalid values use the system language on load.
         public bool InvertColors { get; set; }
         public int InvertKey { get; set; } = (int)Keys.I;
         public int FollowCursorKey { get; set; } = (int)Keys.F;
@@ -43,8 +43,6 @@ internal sealed partial class TrayContext
         public bool SuppressShortcutKeystrokes { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public bool SuppressAltKeyInOfficeApps { get; set; }
-        [JsonIgnore]
-        public bool DebugLoggingEnabled { get; set; }
         public bool StrictDataMode { get; set; }
         public bool WiggleSpotlightEnabled { get; set; } = true;
         public bool CursorEnhancementEnabled { get; set; }
@@ -52,70 +50,21 @@ internal sealed partial class TrayContext
         public int CursorFillColor { get; set; } = unchecked((int)0xFFFFFFFF);
         public int CursorBorderColor { get; set; } = unchecked((int)0xFF000000);
         public bool AutoSwitchMonitor { get; set; } = true;
-        public bool UseCursorMonitorSelection { get; set; }
-        public List<string> SelectedMonitorDeviceNames { get; set; } = new();
+        public List<string>? SelectedMonitorDeviceNames { get; set; }
         public int ZoomMode { get; set; } = (int)TrayContext.ZoomMode.Fullscreen;
         public int LensSize { get; set; } = 360;
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public int LensWidth { get; set; }
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        public int LensHeight { get; set; }
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        public int LensZoomPercent { get; set; }
         public int LensShape { get; set; } = (int)TrayContext.LensShape.Rectangle;
         public int DockPosition { get; set; } = (int)TrayContext.DockPosition.Top;
         public int DockSizePercent { get; set; } = 25;
-        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-        public int DockZoomPercent { get; set; }
-        public int TrackingSource { get; set; } = (int)TrayContext.TrackingSource.MouseCursor;
         public int TrackingMode { get; set; } = (int)QuickZoom.TrackingMode.Automatic;
     }
 
     internal static bool IsKnownSetting(string name) => typeof(Settings).GetProperty(name) != null;
 
+    private static readonly JsonSerializerOptions SettingsJsonOptions = new() { WriteIndented = true };
     private sealed record SettingsWrite(Settings Value, long Revision);
-
-    private static Settings CreateDefaultSettings()
-    {
-        return new Settings
-        {
-            ThemeMode = (int)ThemeMode.AutoSystem,
-            UiFontSize = (int)UiFontSize.Default,
-            StepPercent = 30,
-            MaxPercent = 400,
-            MagnificationEnabled = true,
-            InvertEnabled = false,
-            FollowCursor = true,
-            DisplaySelectionMode = (int)DisplaySelectionMode.AllDisplays,
-            ShortcutInputMode = (int)ShortcutInputMode.Both,
-            EnableKey = (int)Keys.Menu,
-            Language = (int)UiText.GetDefaultLanguage(),
-            InvertColors = false,
-            InvertKey = (int)Keys.I,
-            FollowCursorKey = (int)Keys.F,
-            InvertTrigger = (int)InvertTriggerKind.EnableKeyPlusMiddleClick,
-            SmoothZoom = true,
-            AutoDisableAt100 = true,
-            Fps = 120,
-            CenterCursor = false,
-            SuppressShortcutKeystrokes = false,
-            DebugLoggingEnabled = false,
-            WiggleSpotlightEnabled = true,
-            CursorEnhancementEnabled = false,
-            CursorScale = 100,
-            CursorFillColor = Color.White.ToArgb(),
-            CursorBorderColor = Color.Black.ToArgb(),
-            AutoSwitchMonitor = true,
-            UseCursorMonitorSelection = false,
-            SelectedMonitorDeviceNames = new List<string>(),
-            ZoomMode = (int)ZoomMode.Fullscreen,
-            LensSize = 360,
-            LensShape = (int)LensShape.Rectangle,
-            DockPosition = (int)DockPosition.Top,
-            DockSizePercent = 25,
-            TrackingSource = (int)TrackingSource.MouseCursor
-        };
-    }
 
     private void ApplySettingsModel(Settings s)
     {
@@ -138,13 +87,11 @@ internal sealed partial class TrayContext
         _shortcutInputMode = Enum.IsDefined(typeof(ShortcutInputMode), s.ShortcutInputMode)
             ? (ShortcutInputMode)s.ShortcutInputMode
             : ShortcutInputMode.Both;
-        _enableKey = NormalizeShortcutKey(s.EnableKey, Keys.Menu);
+        (_enableKey, _invertKey, _followCursorKey) = NormalizeShortcuts(s.EnableKey, s.InvertKey, s.FollowCursorKey);
         _language = Enum.IsDefined(typeof(UiLanguage), s.Language)
             ? (UiLanguage)s.Language
             : UiText.GetDefaultLanguage();
         _invertColors = s.InvertColors;
-        _invertKey = NormalizeShortcutKey(s.InvertKey, Keys.I);
-        _followCursorKey = NormalizeShortcutKey(s.FollowCursorKey, Keys.F);
         _invertTrigger = Enum.IsDefined(typeof(InvertTriggerKind), s.InvertTrigger)
             ? (InvertTriggerKind)s.InvertTrigger
             : InvertTriggerKind.EnableKeyPlusMiddleClick;
@@ -161,13 +108,11 @@ internal sealed partial class TrayContext
         _cursorScale = NormalizeCursorScale(s.CursorScale);
         _cursorFillColorArgb = NormalizeCursorColor(s.CursorFillColor, Color.White);
         _cursorBorderColorArgb = NormalizeCursorColor(s.CursorBorderColor, Color.Black);
-        _useCursorMonitorSelection = s.UseCursorMonitorSelection;
         _zoomMode = Enum.IsDefined(typeof(ZoomMode), s.ZoomMode) ? (ZoomMode)s.ZoomMode : ZoomMode.Fullscreen;
         _lensSize = NormalizeLensSize(s.LensSize > 0 ? s.LensSize : s.LensWidth);
         _lensShape = Enum.IsDefined(typeof(LensShape), s.LensShape) ? (LensShape)s.LensShape : LensShape.Rectangle;
         _dockPosition = Enum.IsDefined(typeof(DockPosition), s.DockPosition) ? (DockPosition)s.DockPosition : DockPosition.Top;
         _dockSizePercent = NormalizeDockSizePercent(s.DockSizePercent);
-        _trackingSource = Enum.IsDefined(typeof(TrackingSource), s.TrackingSource) ? (TrackingSource)s.TrackingSource : TrackingSource.MouseCursor;
         _trackingMode = Enum.IsDefined(typeof(TrackingMode), s.TrackingMode) ? (TrackingMode)s.TrackingMode : TrackingMode.Automatic;
         ResetActivityTracking();
         if (!_invertEnabled)
@@ -192,7 +137,6 @@ internal sealed partial class TrayContext
         _wheelDeltaRemainder = 0;
         _pendingExitConfirmation = false;
         _lockedScreen = null;
-        _useCursorMonitorSelection = _displaySelectionMode == DisplaySelectionMode.MonitorUnderCursor;
 
         _selectedMonitorDeviceNames.Clear();
         foreach (string name in (s.SelectedMonitorDeviceNames ?? Enumerable.Empty<string>()).Where(n => !string.IsNullOrWhiteSpace(n)))
@@ -215,17 +159,13 @@ internal sealed partial class TrayContext
             // access to the elevated process's linked standard-user token.
             LocalStorage.RequireLocalPath(_settingsPath);
 
-            string settingsPath = File.Exists(_settingsPath)
-                ? _settingsPath
-                : _screenshotMode && File.Exists(_legacySettingsPath)
-                    ? _legacySettingsPath
-                    : _settingsPath;
-            if (!File.Exists(settingsPath))
+            if (!File.Exists(_settingsPath))
             {
+                _language = UiText.GetDefaultLanguage();
                 return;
             }
 
-            var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(settingsPath));
+            var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(_settingsPath));
             if (s == null)
             {
                 throw new JsonException("The settings file must contain an object.");
@@ -233,26 +173,19 @@ internal sealed partial class TrayContext
 
             ApplySettingsModel(s);
         }
-        catch (JsonException ex)
-        {
-            _settingsLoadFailed = true;
-            ErrorLog.Write("LoadSettings", ex);
-            TryApplyDefaultSettingsAfterLoadFailure();
-        }
         catch (Exception ex)
         {
             _settingsLoadFailed = true;
             ErrorLog.Write("LoadSettings", ex);
             TryApplyDefaultSettingsAfterLoadFailure();
         }
-        UpdateMenuLabels();
     }
 
     private void TryApplyDefaultSettingsAfterLoadFailure()
     {
         try
         {
-            ApplySettingsModel(CreateDefaultSettings());
+            ApplySettingsModel(new Settings());
         }
         catch (Exception ex)
         {
@@ -264,7 +197,6 @@ internal sealed partial class TrayContext
     {
         if (_screenshotMode || _setupPracticeMode || _settingsLoadFailed)
         {
-            UpdateMenuLabels();
             return;
         }
 
@@ -294,8 +226,6 @@ internal sealed partial class TrayContext
         {
             ScheduleSave();
         }
-
-        UpdateMenuLabels();
     }
 
     private void OnSettingsSaveTimerTick(object? sender, EventArgs e)
@@ -376,21 +306,18 @@ internal sealed partial class TrayContext
             Fps = _fps,
             CenterCursor = _centerCursor,
             SuppressShortcutKeystrokes = _suppressShortcutKeystrokes,
-            DebugLoggingEnabled = _debugLoggingEnabled,
             StrictDataMode = _strictDataMode,
             WiggleSpotlightEnabled = _wiggleSpotlightEnabled,
             CursorEnhancementEnabled = _cursorEnhancementEnabled,
             CursorScale = _cursorScale,
             CursorFillColor = _cursorFillColorArgb,
             CursorBorderColor = _cursorBorderColorArgb,
-            UseCursorMonitorSelection = _useCursorMonitorSelection,
             SelectedMonitorDeviceNames = _selectedMonitorDeviceNames.ToList(),
             ZoomMode = (int)_zoomMode,
             LensSize = _lensSize,
             LensShape = (int)_lensShape,
             DockPosition = (int)_dockPosition,
             DockSizePercent = _dockSizePercent,
-            TrackingSource = (int)_trackingSource,
             TrackingMode = (int)_trackingMode
         };
     }
@@ -405,10 +332,23 @@ internal sealed partial class TrayContext
         return _fpsOptions.Contains(fps) ? fps : _fpsOptions[0];
     }
 
-    internal static Keys NormalizeShortcutKey(int key, Keys fallback)
+    internal static (Keys Enable, Keys Invert, Keys Follow) NormalizeShortcuts(int enable, int invert, int follow)
     {
-        return key > (int)Keys.XButton2 && key <= 0xFF &&
-            (key == FnVirtualKey || Enum.IsDefined(typeof(Keys), key)) ? (Keys)key : fallback;
+        // Older versions saved conflicting choices. Keep the activation binding
+        // and repair only invalid or duplicate actions with unused defaults.
+        Keys activation = IsSupportedShortcutKey((Keys)enable) ? (Keys)enable : Keys.Menu;
+        Keys inversion = Choose((Keys)invert, Keys.I, activation);
+        Keys following = Choose((Keys)follow, Keys.F, activation, inversion);
+        return (activation, inversion, following);
+
+        static Keys Choose(Keys requested, Keys fallback, Keys first, Keys second = Keys.None)
+        {
+            bool Available(Keys key) => ShortcutKeyConflictId(key) != ShortcutKeyConflictId(first) &&
+                                        ShortcutKeyConflictId(key) != ShortcutKeyConflictId(second);
+            if (IsSupportedShortcutKey(requested) && Available(requested)) return requested;
+            if (Available(fallback)) return fallback;
+            return Available(Keys.Menu) ? Keys.Menu : Keys.I;
+        }
     }
 
     private static int NormalizeLensSize(int size)
@@ -443,7 +383,7 @@ internal sealed partial class TrayContext
                 if (snapshot.Revision <= _settingsWrittenRevision) return;
                 FilePersistence.WriteAllTextAtomic(
                     _settingsPath,
-                    JsonSerializer.Serialize(snapshot.Value, new JsonSerializerOptions { WriteIndented = true }));
+                    JsonSerializer.Serialize(snapshot.Value, SettingsJsonOptions));
                 _settingsWrittenRevision = snapshot.Revision;
                 lock (_settingsSaveSync)
                 {
@@ -473,13 +413,12 @@ internal sealed partial class TrayContext
                         StartupDialogs.ShowWarning(L("Common.AppName"), L("Settings.SaveFailedTitle"), L("Settings.SaveFailedBody"));
                 });
         }
-
     }
 
     private void ResetSettingsToDefaults()
     {
         if (!_screenshotMode && !_setupPracticeMode) ErrorLog.Stop();
-        ApplySettingsModel(CreateDefaultSettings());
+        ApplySettingsModel(new Settings());
         _settingsLoadFailed = false;
         _animAnchorValid = false;
         _animTimer?.Stop();
@@ -495,11 +434,6 @@ internal sealed partial class TrayContext
         {
             RefreshSettingsWindow(SettingsPage.General);
         }
-    }
-
-    private void UpdateMenuLabels()
-    {
-        // Reserved for future live-menu label updates. The current tray UI is rebuilt instead.
     }
 
     private static int NormalizeCursorColor(int argb, Color fallback)
@@ -522,6 +456,8 @@ internal sealed partial class TrayContext
     {
         return key switch
         {
+            Keys.XButton1 => L("Common.MouseButton", 4),
+            Keys.XButton2 => L("Common.MouseButton", 5),
             Keys.ControlKey => L("Common.KeyCtrl"),
             Keys.Menu => L("Common.KeyAlt"),
             Keys.RMenu => L("Common.KeyAltGr"),
@@ -631,106 +567,4 @@ internal sealed partial class TrayContext
         L("Settings.ShortcutModeKeyboardOnly"),
         L("Settings.ShortcutModeMouseOnly")
     ];
-
-    private string[] BuildPrimaryKeyItems() => BuildKeyItemLabels(new[]
-    {
-        Keys.Menu,
-        Keys.ControlKey,
-        Keys.ShiftKey,
-        Keys.LWin,
-        Keys.A,
-        Keys.Q,
-        Keys.Z,
-        Keys.F1,
-        Keys.F2,
-        Keys.F3,
-        Keys.F4,
-        Keys.F5,
-        Keys.F6,
-        Keys.F7,
-        Keys.F8,
-        Keys.F9,
-        Keys.F10,
-        Keys.F11,
-        Keys.F12,
-        Keys.Oem1,
-        Keys.Oem7,
-        Keys.Oem4,
-        Keys.Space
-    }, _enableKey);
-
-    private string[] BuildSecondaryKeyItems(Keys current) => BuildKeyItemLabels(new[]
-    {
-        Keys.I,
-        Keys.F,
-        Keys.C,
-        Keys.X,
-        Keys.Z,
-        Keys.Q,
-        Keys.E,
-        Keys.R,
-        Keys.T,
-        Keys.G,
-        Keys.F1,
-        Keys.F2,
-        Keys.F3,
-        Keys.F4,
-        Keys.F5,
-        Keys.F6,
-        Keys.F7,
-        Keys.F8,
-        Keys.F9,
-        Keys.F10,
-        Keys.F11,
-        Keys.F12,
-        Keys.Oem1,
-        Keys.Oem7,
-        Keys.Oem4
-    }, current);
-
-    private string[] BuildKeyItemLabels(IEnumerable<Keys> defaults, Keys current)
-    {
-        var items = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-
-        void AddKey(Keys key)
-        {
-            string label = KeyLabel(key);
-            if (seen.Add(label))
-            {
-                items.Add(label);
-            }
-        }
-
-        foreach (Keys key in defaults)
-        {
-            AddKey(key);
-        }
-
-        AddKey(current);
-        return items.ToArray();
-    }
-
-    private Keys ParseKeySelection(string value, Keys fallback, IEnumerable<Keys> candidates)
-    {
-        foreach (Keys key in candidates)
-        {
-            if (string.Equals(value, KeyLabel(key), StringComparison.Ordinal))
-            {
-                return key;
-            }
-        }
-
-        return fallback;
-    }
-
-    private string InvertTriggerLabel() => _invertTrigger switch
-    {
-        InvertTriggerKind.EnableKeyPlusMiddleClick => L("Settings.Trigger.EnableMiddle", KeyLabel(_enableKey)),
-        InvertTriggerKind.EnableKeyPlusXButton1 => L("Settings.Trigger.EnableX1", KeyLabel(_enableKey)),
-        InvertTriggerKind.EnableKeyPlusXButton2 => L("Settings.Trigger.EnableX2", KeyLabel(_enableKey)),
-        InvertTriggerKind.CustomKey => KeyLabel(_invertKey),
-        _ => L("Common.Unknown")
-    };
-
 }

@@ -29,7 +29,6 @@ internal enum TrayFluentIcon
 
 internal static partial class FluentTrayIcons
 {
-    private const float ViewBoxSize = 20f;
     private static readonly object PathCacheSync = new();
     private static readonly Dictionary<TrayFluentIcon, GraphicsPath> PathCache = new();
 

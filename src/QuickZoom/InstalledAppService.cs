@@ -3,9 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Security.AccessControl;
-using System.Security.Cryptography;
 using System.Security.Principal;
-using System.Text;
 
 namespace QuickZoom;
 
@@ -100,16 +98,6 @@ internal static class InstalledAppService
                 throw new IOException("The install location permits non-administrator writes.");
         }
     }
-
-    private static readonly string[] OptionalPayloadFileNames =
-    [
-        "D3DCompiler_47_cor3.dll",
-        "PenImc_cor3.dll",
-        "PresentationNative_cor3.dll",
-        "vcruntime140_cor3.dll",
-        "wpfgfx_cor3.dll",
-        "QuickZoom.pdb"
-    ];
 
     internal static bool IsManagedInstallPath(string? exePath)
     {
@@ -283,8 +271,7 @@ internal static class InstalledAppService
             Directory.CreateDirectory(VersionsRoot);
             HardenInstallDirectory(VersionsRoot);
 
-            string payloadId = GetPayloadId(sourceExePath);
-            string targetDirectory = Path.Combine(VersionsRoot, payloadId + "-" + Guid.NewGuid().ToString("N"));
+            string targetDirectory = Path.Combine(VersionsRoot, AppInfo.ProductVersion + "-" + Guid.NewGuid().ToString("N"));
             if (!IsUnderRoot(Path.GetFullPath(targetDirectory), VersionsRoot))
             {
                 throw new InvalidOperationException("The managed install target resolved outside the QuickZoom install root.");
@@ -383,6 +370,7 @@ internal static class InstalledAppService
             return null;
         }
 
+        LocalStorage.RequireLocalPath(pointerPath);
         string? pointer = File.ReadAllText(pointerPath).Trim();
         if (string.IsNullOrWhiteSpace(pointer))
         {
@@ -405,9 +393,11 @@ internal static class InstalledAppService
             return null;
         }
 
+        LocalStorage.RequireLocalPath(rootPath);
         DateTime newestWrite = DateTime.MinValue;
         string? newestExe = null;
-        foreach (string candidate in Directory.GetFiles(rootPath, "QuickZoom.exe", SearchOption.AllDirectories))
+        foreach (string candidate in Directory.EnumerateFiles(rootPath, "QuickZoom.exe",
+            new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
         {
             DateTime writeTime = File.GetLastWriteTimeUtc(candidate);
             if (writeTime > newestWrite)
@@ -424,17 +414,8 @@ internal static class InstalledAppService
     {
         yield return (sourceExePath, Path.GetFileName(sourceExePath));
 
-        foreach (string fileName in OptionalPayloadFileNames)
-        {
-            string candidate = Path.Combine(sourceDirectory, fileName);
-            if (File.Exists(candidate) && !string.Equals(candidate, sourceExePath, StringComparison.OrdinalIgnoreCase))
-            {
-                yield return (candidate, fileName);
-            }
-        }
-
         string baseName = Path.GetFileNameWithoutExtension(sourceExePath);
-        foreach (string extension in new[] { ".json", ".runtimeconfig.json", ".deps.json" })
+        foreach (string extension in new[] { ".runtimeconfig.json", ".deps.json" })
         {
             string candidate = Path.Combine(sourceDirectory, baseName + extension);
             if (File.Exists(candidate))
@@ -449,36 +430,11 @@ internal static class InstalledAppService
             yield break;
         }
 
-        foreach (string localeFile in Directory.GetFiles(localesDirectory, "*.json", SearchOption.TopDirectoryOnly))
+        LocalStorage.RequireLocalPath(localesDirectory);
+        foreach (string localeFile in Directory.EnumerateFiles(localesDirectory, "*.json", SearchOption.TopDirectoryOnly))
         {
             yield return (localeFile, Path.Combine(LocalesFolderName, Path.GetFileName(localeFile)));
         }
-    }
-
-    private static string GetPayloadId(string exePath)
-    {
-        exePath = Path.GetFullPath(exePath);
-        string sourceDirectory = Path.GetDirectoryName(exePath)
-            ?? throw new InvalidOperationException("Could not determine the source directory.");
-
-        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach ((string sourcePath, string relativePath) in EnumeratePayloadFiles(exePath, sourceDirectory))
-        {
-            byte[] nameBytes = Encoding.UTF8.GetBytes(NormalizeRelativePath(relativePath));
-            hash.AppendData(nameBytes);
-            hash.AppendData([0]);
-
-            using FileStream stream = File.OpenRead(sourcePath);
-            byte[] buffer = new byte[81920];
-            int bytesRead;
-            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                hash.AppendData(buffer, 0, bytesRead);
-            }
-        }
-
-        byte[] digest = hash.GetHashAndReset();
-        return Convert.ToHexString(digest.AsSpan(0, 8));
     }
 
     private static string NormalizeRelativePath(string relativePath)

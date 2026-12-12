@@ -26,6 +26,14 @@ internal static class UiReleaseChecks
         object palette = assembly.GetType("QuickZoom.ThemePalettes", true)!
             .GetProperty("Light", BindingFlags.Static | BindingFlags.Public)!.GetValue(null)!;
         CheckResizeLayout(assembly, palette);
+        Type sectionType = assembly.GetType("QuickZoom.SettingsSection", true)!;
+        using (var section = (Control)Activator.CreateInstance(sectionType, palette, "", "")!)
+        {
+            Control[] rows = [new Label(), new Label(), new Label()];
+            foreach (Control row in rows) sectionType.GetMethod("AddRow")!.Invoke(section, [row]);
+            sectionType.GetMethod("ClearRows")!.Invoke(section, null);
+            if (rows.Any(row => !row.IsDisposed)) throw new Exception("A removed settings row escaped disposal.");
+        }
         Type dropdownType = assembly.GetType("QuickZoom.ModernDropdown", true)!;
         foreach (bool disposeOwnerBeforeCallback in new[] { false, true })
         {
@@ -48,7 +56,6 @@ internal static class UiReleaseChecks
         void Set(string name, object? value) => contextType.GetField(name, Instance)!.SetValue(context, value);
         string path = Path.Combine(root, "ui-release.json");
         Set("_settingsPath", path);
-        Set("_legacySettingsPath", path);
         Set("_runtimeStopped", true);
         using var hiddenForm = new VisibilityProbeForm();
         _ = hiddenForm.Handle;

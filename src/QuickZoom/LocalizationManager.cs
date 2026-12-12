@@ -25,7 +25,6 @@ internal sealed class LocalizationManager
 
     private readonly object _sync = new();
     private readonly Dictionary<UiLanguage, LocaleTable> _cache = new();
-    private readonly HashSet<UiLanguage> _validatedLocales = new();
     private readonly HashSet<string> _missingKeyLog = new(StringComparer.Ordinal);
     private readonly HashSet<string> _missingLocaleLog = new(StringComparer.OrdinalIgnoreCase);
 
@@ -183,18 +182,15 @@ internal sealed class LocalizationManager
             "rtl",
             StringComparison.OrdinalIgnoreCase);
 
-        var localizedValues = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach ((string key, string value) in values)
+        // Keep the deserialized dictionary instead of copying every translation.
+        foreach (string key in values.Keys)
         {
-            if (!key.StartsWith('$'))
-            {
-                localizedValues[key] = value;
-            }
+            if (key.StartsWith('$')) values.Remove(key);
         }
 
         return new LocaleTable
         {
-            Values = localizedValues,
+            Values = values,
             LanguageTag = languageTag,
             NativeName = nativeName,
             FormattingCulture = formattingCulture,
@@ -270,11 +266,6 @@ internal sealed class LocalizationManager
 
     private void ValidateKeyParity(UiLanguage language, LocaleTable table, LocaleTable englishTable)
     {
-        if (!_validatedLocales.Add(language))
-        {
-            return;
-        }
-
         var missingKeys = new List<string>();
         foreach (string key in englishTable.Values.Keys)
         {

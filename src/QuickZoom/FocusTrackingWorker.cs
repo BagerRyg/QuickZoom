@@ -47,7 +47,7 @@ internal sealed class FocusTrackingWorker : IDisposable
         {
             while (!_stopped)
             {
-                _wake.WaitOne(100);
+                _wake.WaitOne();
                 Request? request = Interlocked.Exchange(ref _request, null);
                 if (_stopped || request == null || Environment.TickCount64 - request.At > 400) continue;
                 try
@@ -247,7 +247,14 @@ internal sealed class FocusGeometryReader : IDisposable
             // a clone to one character; this never changes selection or reads text.
             copy.ExpandToEnclosingUnit(0);
             rect = Bounds(copy.GetBoundingRectangles());
-            return rect.HasValue ? new Rectangle(rect.Value.Left, rect.Value.Top, 1, rect.Value.Height) : null;
+            if (rect.HasValue) return new Rectangle(rect.Value.Left, rect.Value.Top, 1, rect.Value.Height);
+
+            // At the end of a WPF document there is no next character to expand to.
+            // Use the trailing edge of the previous character on the clone only.
+            copy.MoveEndpointByRange(1, range, end ? 1 : 0);
+            if (copy.MoveEndpointByUnit(0, 0, -1) != -1) return null;
+            rect = Bounds(copy.GetBoundingRectangles());
+            return rect.HasValue ? new Rectangle(rect.Value.Right, rect.Value.Top, 1, rect.Value.Height) : null;
         }
         finally { Release(copy); }
     }

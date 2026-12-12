@@ -16,28 +16,22 @@ internal static class AppThemeBootstrap
 
     internal static int ReadPersistedThemeMode()
     {
-        foreach (string path in new[] { AppPaths.SettingsPath, AppPaths.LegacySettingsPath })
+        try
         {
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    continue;
-                }
+            if (!File.Exists(AppPaths.SettingsPath)) return AutoSystem;
 
-                using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
-                if (document.RootElement.TryGetProperty("ThemeMode", out JsonElement value) &&
-                    value.ValueKind == JsonValueKind.Number &&
-                    value.TryGetInt32(out int themeMode) &&
-                    themeMode is >= AutoSystem and <= Light)
-                {
-                    return themeMode;
-                }
-            }
-            catch (Exception ex)
+            using JsonDocument document = JsonDocument.Parse(File.ReadAllText(AppPaths.SettingsPath));
+            if (document.RootElement.TryGetProperty("ThemeMode", out JsonElement value) &&
+                value.ValueKind == JsonValueKind.Number &&
+                value.TryGetInt32(out int themeMode) &&
+                themeMode is >= AutoSystem and <= Light)
             {
-                ErrorLog.WriteThrottled("ThemeBootstrap.Read", ex);
+                return themeMode;
             }
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.WriteThrottled("ThemeBootstrap.Read", ex);
         }
 
         return AutoSystem;

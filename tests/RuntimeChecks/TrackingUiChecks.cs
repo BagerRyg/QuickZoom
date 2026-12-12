@@ -385,6 +385,14 @@ internal static class TrackingUiChecks
         Point delta = new(cursor.X - hit.X, cursor.Y - hit.Y);
         popup.Location = new Point(popup.Left + delta.X, popup.Top + delta.Y);
         if (menu.Visible) menu.Location = new Point(menu.Left + delta.X, menu.Top + delta.Y);
+        // Reassert the test popup's z-order after moving it beneath the cursor.
+        // Another topmost window may have covered it while the menu opened.
+        if (WindowFromPoint(Cursor.Position) != target.Handle)
+        {
+            popup.TopMost = false;
+            popup.TopMost = true;
+            Application.DoEvents();
+        }
         Rectangle bounds = popup.Bounds;
         nint location = (nint)((point.Y << 16) | (point.X & 0xffff));
         foreach (int messageId in new[] { 0x0201, 0x0202 })

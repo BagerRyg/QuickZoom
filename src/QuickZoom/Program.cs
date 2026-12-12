@@ -13,6 +13,8 @@ using System.Xml;
 using System.Xml.Linq;
 using Microsoft.Win32;
 
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace QuickZoom;
 
 internal static class Program
@@ -274,7 +276,7 @@ internal static class Program
         {
             if (!StartupTaskService.IsReadyForCurrentBuild(out _)) return;
             TryCleanupLegacyUserStartupEntries(exePath);
-            if (isAdmin) TryCleanupLegacyScheduledTasks(exePath);
+            if (isAdmin) TryCleanupLegacyScheduledTasks();
         });
 
         if (isAdmin && InstalledAppService.IsManagedInstallPath(exePath) &&
@@ -544,7 +546,7 @@ internal static class Program
 
         if (!TryRegisterElevatedStartupTask(installedExePath, targetUser: null, out errorMessage) ||
             !InstalledAppService.TryCommitInstalledPayload(installedExePath, out errorMessage)) return false;
-        TryCleanupLegacyScheduledTasks(installedExePath);
+        TryCleanupLegacyScheduledTasks();
         return true;
     }
 
@@ -583,7 +585,7 @@ internal static class Program
             }
 
             TryCleanupLegacyUserStartupEntries(sourceExePath);
-            TryCleanupLegacyScheduledTasks(installedExePath);
+            TryCleanupLegacyScheduledTasks();
 
             bool ready = StartupTaskService.WaitUntilReady(installedExePath, targetUser);
             ErrorLog.Write(
@@ -1337,7 +1339,7 @@ internal static class Program
     {
         try
         {
-            RemoveLegacyRunEntries(currentExePath);
+            LocalStorage.RunAsUser(() => RemoveLegacyRunEntries(currentExePath));
         }
         catch (Exception ex)
         {
@@ -1346,7 +1348,7 @@ internal static class Program
 
         try
         {
-            RemoveLegacyStartupFolderEntries(currentExePath);
+            LocalStorage.RunAsUser(() => RemoveLegacyStartupFolderEntries(currentExePath));
         }
         catch (Exception ex)
         {
@@ -1383,12 +1385,15 @@ internal static class Program
     private static void RemoveLegacyStartupFolderEntries(string? currentExePath)
     {
         string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-        if (string.IsNullOrWhiteSpace(startupFolder) || !Directory.Exists(startupFolder))
+        if (string.IsNullOrWhiteSpace(startupFolder))
         {
             return;
         }
 
-        foreach (string candidatePath in Directory.GetFiles(startupFolder))
+        LocalStorage.RequireLocalPath(startupFolder);
+        if (!Directory.Exists(startupFolder)) return;
+
+        foreach (string candidatePath in Directory.EnumerateFiles(startupFolder))
         {
             if (!LooksLikeQuickZoomStartupFile(candidatePath))
             {
@@ -1400,12 +1405,13 @@ internal static class Program
                 continue;
             }
 
+            LocalStorage.RequireLocalPath(candidatePath);
             File.Delete(candidatePath);
             ErrorLog.Write("StartupCleanup.StartupFolder", "Removed legacy Startup-folder entry: " + candidatePath);
         }
     }
 
-    private static void TryCleanupLegacyScheduledTasks(string? currentExePath)
+    private static void TryCleanupLegacyScheduledTasks()
     {
         foreach (string taskName in GetQuickZoomTaskNames())
         {
@@ -1579,26 +1585,14 @@ internal static class Program
 
     private static bool LooksLikeQuickZoomStartupFile(string path)
     {
-        try
-        {
-            string fileNameWithoutExtension = Path.GetFileNameWithoutExtension(path);
-            if (!fileNameWithoutExtension.StartsWith("QuickZoom", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            string extension = Path.GetExtension(path);
-            return extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
-                   extension.Equals(".url", StringComparison.OrdinalIgnoreCase) ||
-                   extension.Equals(".bat", StringComparison.OrdinalIgnoreCase) ||
-                   extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
-                   extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase) ||
-                   extension.Equals(".exe", StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
+        string name = Path.GetFileNameWithoutExtension(path);
+        if (!name.Equals("QuickZoom", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("QuickZoom2", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("QuickZoom 2", StringComparison.OrdinalIgnoreCase) &&
+            !LegacyStartupTaskNames.Contains(name, StringComparer.OrdinalIgnoreCase))
             return false;
-        }
+
+        return Path.GetExtension(path).ToLowerInvariant() is ".lnk" or ".url" or ".bat" or ".cmd" or ".ps1" or ".exe";
     }
 
     private static bool LooksLikeQuickZoomStartupReference(string name, string? value)

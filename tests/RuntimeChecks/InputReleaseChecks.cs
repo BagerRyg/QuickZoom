@@ -1,6 +1,7 @@
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 
 internal static class InputReleaseChecks
 {
@@ -22,9 +23,8 @@ internal static class InputReleaseChecks
         {
             // This constructor installs no hooks or magnifier. All replay calls
             // use an in-memory sender so these checks never inject native input.
-            Set("_keyboardInputSender", (Func<Array, uint>)Replay);
+            Set("_shortcutInputSender", (Func<Array, uint>)Replay);
             Set("_settingsPath", Path.Combine(root, "input-release.json"));
-            Set("_legacySettingsPath", Path.Combine(root, "input-release.json"));
             Set("_suppressShortcutKeystrokes", false);
             Set("_enableKey", Keys.ControlKey);
             Set("_followCursorKey", Keys.F);
@@ -135,10 +135,173 @@ internal static class InputReleaseChecks
             }
             Check(replayCalls > 0 && replayResults.Count == 0 && deliveredKeys.Count == 0,
                 "all simulated replay outcomes were consumed without native input or stuck keys");
+            CheckSideButtons();
         }
         finally
         {
             Marshal.FreeHGlobal(dataPointer);
+        }
+
+        void CheckSideButtons()
+        {
+            // Call the hook core directly. Disable the native magnifier and replace
+            // SendInput so neither test actions nor replay reach the desktop.
+            int starts = 0, stops = 0;
+            Set("_initializeMagnification", (Func<bool>)(() => { starts++; return false; }));
+            Set("_uninitializeMagnification", (Func<bool>)(() => { stops++; return true; }));
+            Set("_smoothZoom", false);
+            Set("_stepPercent", 30);
+            Set("_enabled", true);
+            Set("_invertEnabled", true);
+            Set("_invertColors", false);
+            Set("_zoomPercent", 100);
+            Set("_followCursor", true);
+            void Mode(string mode) => Set("_shortcutInputMode",
+                Enum.Parse(type.GetNestedType("ShortcutInputMode", BindingFlags.NonPublic)!, mode));
+            Mode("Both");
+            object? Call(string name, params object?[] values) => type.GetMethod(name, Instance)!.Invoke(context, values);
+            Type roleType = type.GetNestedType("ShortcutKeyRole", BindingFlags.NonPublic)!;
+            bool Rejected(string role, Keys key)
+            {
+                object result = Call("GetShortcutValidation", Enum.Parse(roleType, role), key)!;
+                return result.GetType().GetProperty("Level")!.GetValue(result)!.ToString() == "Error";
+            }
+
+            var clicks = new List<(uint Button, uint Flags)>();
+            IntPtr marker = (IntPtr)type.GetField("ShortcutReplayExtraInfo", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+            Set("_shortcutInputSender", (Func<Array, uint>)(inputs =>
+            {
+                foreach (object input in inputs)
+                {
+                    object union = input.GetType().GetField("data")!.GetValue(input)!;
+                    object mouse = union.GetType().GetField("mouse")!.GetValue(union)!;
+                    object Field(string name) => mouse.GetType().GetField(name)!.GetValue(mouse)!;
+                    if ((uint)input.GetType().GetField("type")!.GetValue(input)! != 0 || (IntPtr)Field("dwExtraInfo") != marker)
+                        throw new Exception("Mouse replay was not marked.");
+                    clicks.Add(((uint)Field("mouseData"), (uint)Field("dwFlags")));
+                }
+                return (uint)inputs.Length;
+            }));
+            Type mouseType = type.GetNestedType("MSLLHOOKSTRUCT", BindingFlags.NonPublic)!;
+            bool Mouse(int message, int value, bool replay = false)
+            {
+                object data = Activator.CreateInstance(mouseType)!;
+                mouseType.GetField("mouseData")!.SetValue(data, value << 16);
+                if (replay) mouseType.GetField("dwExtraInfo")!.SetValue(data, marker);
+                IntPtr pointer = Marshal.AllocHGlobal(Marshal.SizeOf(mouseType));
+                try
+                {
+                    Marshal.StructureToPtr(data, pointer, false);
+                    return (IntPtr)Call("HookCallbackCore", 0, (IntPtr)message, pointer)! == (IntPtr)1;
+                }
+                finally { Marshal.FreeHGlobal(pointer); }
+            }
+
+            foreach (int id in new[] { 1, 2 })
+            {
+                Keys activation = id == 1 ? Keys.XButton1 : Keys.XButton2;
+                Keys action = id == 1 ? Keys.XButton2 : Keys.XButton1;
+                Mode(id == 1 ? "Both" : "MouseOnly");
+                Set("_enableKey", activation);
+                Set("_invertKey", action);
+                Set("_followCursorKey", Keys.F);
+                Keys captured = Keys.None;
+                Set("_captureSideButton", (Func<Keys, bool>)(key => { captured = key; return true; }));
+                Check(Mouse(0x20B, id) && captured == activation && Mouse(0x20C, id) && !Get<bool>("_enableKeyPressed"),
+                    "capture takes precedence over an existing side binding " + id);
+                Set("_captureSideButton", null);
+                Check(!Rejected("Enable", activation) && Rejected("Invert", activation) &&
+                    Rejected("FollowCursor", action) && Rejected("Enable", action) && Rejected("Invert", Keys.F),
+                    "conflicts are rejected in all three binding roles " + id);
+                Check(Mouse(0x20B, id) && Mouse(0x20A, 60) && Mouse(0x20A, 60) && Mouse(0x20A, 20) &&
+                    Mouse(0x20C, id) && !Get<bool>("_enableKeyPressed") && Get<int>("_wheelDeltaRemainder") == 0 &&
+                    clicks.Count == 0 && Get<int>("_zoomPercent") == 100, "wheel input returns before rendering " + id);
+                Application.DoEvents();
+                Check(Get<int>("_zoomPercent") == 130, "high-resolution wheel steps zoom after release " + id);
+                Check(Mouse(0x20B, id) && Mouse(0x20A, -120) && Mouse(0x20C, id), "side + wheel down consumed " + id);
+                Application.DoEvents();
+                Check(Get<int>("_zoomPercent") == 100, "side + wheel down zooms out " + id);
+                foreach (int releasedFirst in new[] { id, 3 - id })
+                {
+                    Check(Mouse(0x20B, id) && Mouse(0x20B, 3 - id) && Mouse(0x20B, 3 - id) &&
+                        Mouse(0x20C, releasedFirst) && Mouse(0x20C, 3 - releasedFirst) &&
+                        clicks.Count == 0, $"side inversion consumes both releases, activation {id}, released first {releasedFirst}");
+                    Application.DoEvents();
+                    Check(Get<bool>("_invertColors"), "side inversion fires once " + id);
+                    Set("_invertColors", false);
+                }
+                Check(Mouse(0x20B, id) && clicks.Count == 0 && Mouse(0x20C, id) &&
+                    clicks.SequenceEqual([((uint)id, 0x80u), ((uint)id, 0x100u)]),
+                    "a plain side tap replays exactly one matching Back or Forward click " + id);
+                Mouse(0x20B, id, true);
+                Mouse(0x20C, id, true);
+                Check(clicks.Count == 2 && !Get<bool>("_enableKeyPressed"), "replayed side events cannot recurse");
+                clicks.Clear();
+            }
+            Mode("MouseOnly");
+            Set("_enableKey", Keys.XButton1);
+            Set("_invertKey", Keys.I);
+            Set("_suppressShortcutKeystrokes", true);
+            Set("_autoDisableAt100", true);
+            Set("_stepPercent", 46);
+            for (int cycle = 0; cycle < 100; cycle++)
+            {
+                int before = starts;
+                if (!Mouse(0x20B, 1) || !Mouse(0x20A, 120) || !Mouse(0x207, 0) || !Mouse(0x207, 0) ||
+                    !Mouse(0x208, 0) || starts != before || Get<bool>("_invertColors"))
+                    throw new Exception("Mouse hook ran native work or leaked a middle click.");
+                Application.DoEvents();
+                if (Get<int>("_zoomPercent") != 146 || !Get<bool>("_invertColors") || starts != before + 1)
+                    throw new Exception("Queued zoom and inversion should render together.");
+                Mouse(0x20A, -120);
+                Application.DoEvents();
+                Set("_magActive", true); // Only the stubbed teardown runs at 100%.
+                if (!Mouse(0x207, 0) || !Mouse(0x20C, 1) || !Mouse(0x208, 0) || stops != cycle)
+                    throw new Exception("Releasing activation first leaked input or ran teardown in the hook.");
+                Application.DoEvents();
+                if (Get<int>("_zoomPercent") != 100 || Get<bool>("_invertColors") ||
+                    Get<bool>("_magActive") || Get<bool>("_enableKeyPressed") || stops != cycle + 1)
+                    throw new Exception("Magnification did not reset after the final inversion.");
+            }
+            Check(clicks.Count == 0, "100 Mouse 4 zoom and middle-click cycles defer native work and never navigate");
+            Set("_suppressShortcutKeystrokes", false);
+            Set("_enableKey", Keys.ControlKey);
+            Set("_invertKey", Keys.XButton1);
+            Set("_followCursorKey", Keys.XButton2);
+            Mode("KeyboardOnly");
+            Send(Keys.LControlKey, false);
+            Check(!Mouse(0x20B, 2) && !Mouse(0x20C, 2) && Get<bool>("_followCursor"),
+                "keyboard-only mode leaves side-button actions to the active app");
+            Send(Keys.LControlKey, true);
+            Mode("Both");
+            Send(Keys.LControlKey, false);
+            Check(Mouse(0x20B, 2) && Mouse(0x20C, 2) && !Get<bool>("_followCursor"),
+                "keyboard activation plus a side button toggles following");
+            Send(Keys.LControlKey, true);
+            Check(Rejected("Invert", Keys.RControlKey) && Rejected("Enable", Keys.Z) &&
+                Rejected("FollowCursor", Keys.Add) && Rejected("Invert", Keys.MButton),
+                "modifier aliases and built-in inputs cannot be double-bound");
+
+            string path = Get<string>("_settingsPath");
+            File.WriteAllText(path, JsonSerializer.Serialize(Call("CreateSettingsSnapshot")));
+            Set("_invertKey", Keys.I);
+            Set("_followCursorKey", Keys.F);
+            Call("LoadSettings");
+            Check(Get<Keys>("_invertKey") == Keys.XButton1 && Get<Keys>("_followCursorKey") == Keys.XButton2,
+                "side-button action bindings survive a settings round trip");
+            File.WriteAllText(path, """{"EnableKey":5,"InvertKey":5,"FollowCursorKey":5}""");
+            Call("LoadSettings");
+            Check(Get<Keys>("_enableKey") == Keys.XButton1 && Get<Keys>("_invertKey") == Keys.I &&
+                Get<Keys>("_followCursorKey") == Keys.F, "duplicate saved side bindings recover to distinct keys");
+            Type setup = assembly.GetType("QuickZoom.FirstRunSetup", true)!;
+            const BindingFlags stat = BindingFlags.Static | BindingFlags.NonPublic;
+            object initial = setup.GetMethod("ReadInitialSelection", stat)!.Invoke(null, [path])!;
+            setup.GetMethod("SaveSelection", stat)!.Invoke(null, [initial, path]);
+            using var saved = JsonDocument.Parse(File.ReadAllText(path));
+            Check(saved.RootElement.GetProperty("EnableKey").GetInt32() == 5 &&
+                saved.RootElement.GetProperty("InvertKey").GetInt32() == (int)Keys.I &&
+                saved.RootElement.GetProperty("FollowCursorKey").GetInt32() == (int)Keys.F,
+                "replaying setup preserves the side activation and repairs duplicate actions");
         }
 
         IntPtr Send(Keys key, bool keyUp)

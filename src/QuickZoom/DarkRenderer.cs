@@ -85,34 +85,3 @@ internal static class ThemePalettes
         AccentPressed = SystemColors.Highlight
     };
 }
-
-internal sealed class TrayMenuRenderer(ThemePalette palette) : ToolStripRenderer
-{
-    private readonly ThemePalette _palette = palette;
-
-    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-    {
-        e.Graphics.Clear(_palette.MenuBackground);
-    }
-
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
-    {
-        e.TextColor = e.Item.Enabled ? _palette.Text : _palette.DisabledText;
-        base.OnRenderItemText(e);
-    }
-
-    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-    {
-        if (e.Item.Selected)
-        {
-            using var br = new SolidBrush(_palette.HoverBackground);
-            e.Graphics.FillRectangle(br, new Rectangle(3, 2, e.Item.Width - 6, e.Item.Height - 4));
-        }
-    }
-
-    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-    {
-        using var p = new Pen(_palette.Separator);
-        e.Graphics.DrawLine(p, 12, e.Item.Height / 2, e.Item.Width - 12, e.Item.Height / 2);
-    }
-}

@@ -45,8 +45,6 @@ internal sealed partial class TrayContext
         InstallHook();
         InstallKeyboardHook();
         InitTimers();
-        _focusTracking = new FocusTrackingWorker();
-        UpdateMenuLabels();
         _coreRuntimeInitialized = true;
     }
 
@@ -300,7 +298,6 @@ internal sealed partial class TrayContext
 
         var root = popup.ContentHost;
         root.SuspendLayout();
-        root.Controls.Clear();
         root.MinimumSize = new Size(trayContentWidth, 0);
         root.MaximumSize = new Size(trayContentWidth, 0);
         root.Width = trayContentWidth;
@@ -641,8 +638,6 @@ internal sealed partial class TrayContext
         _trayPopup?.RefreshAnchoredLayout(_lastTrayPopupAnchor == Point.Empty ? Cursor.Position : _lastTrayPopupAnchor);
     }
 
-    private string GetOnOffText(bool value) => value ? L("Common.On") : L("Common.Off");
-
     private void ShowTrayRowDone(TrayMenuRow row, string defaultTitle)
     {
         row.Title = L("Tray.ActionCompleted");
@@ -805,7 +800,6 @@ internal sealed partial class TrayContext
         }
 
         UpdateStartupServiceStatusLabel();
-        PopulateDisplayOptionsHost();
         _trayPopup.RefreshAnchoredLayout(_lastTrayPopupAnchor == Point.Empty ? Cursor.Position : _lastTrayPopupAnchor);
     }
 

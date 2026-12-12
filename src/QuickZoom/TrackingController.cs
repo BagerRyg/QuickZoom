@@ -26,6 +26,8 @@ internal sealed class TrackingController
     private IntPtr _foreground;
 
     internal TrackingMode Mode { get; set; }
+    internal bool WantsKeyboard => Mode == TrackingMode.KeyboardAndTyping ||
+                                   Mode == TrackingMode.Automatic && _keyboardIntent;
     internal bool KeyboardActive { get; private set; }
     internal Rectangle? Target => KeyboardActive ? _target : null;
     internal int SelectionDirection { get; private set; } = 1;
@@ -100,9 +102,7 @@ internal sealed class TrackingController
             _intentStarted = Math.Max(_intentStarted, now);
         }
 
-        bool wantsKeyboard = Mode == TrackingMode.KeyboardAndTyping ||
-                             Mode == TrackingMode.Automatic && _keyboardIntent;
-        if (!wantsKeyboard)
+        if (!WantsKeyboard)
         {
             KeyboardActive = false;
             _target = null;

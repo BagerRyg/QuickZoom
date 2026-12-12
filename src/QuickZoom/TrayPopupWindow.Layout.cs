@@ -12,10 +12,14 @@ internal sealed partial class TrayPopupWindow
 
     internal float ContentScale { get; private set; } = 1f;
 
-    internal void PrepareContentUpdate()
+    internal void PrepareContentUpdate(Control container)
     {
-        if (_contentMetrics.Count > 0)
-            FitContentToWorkingArea(new Size(int.MaxValue / 2, int.MaxValue / 2));
+        if (_contentMetrics.Count == 0) return;
+
+        // Restore original fonts before disposing rows and dropping their metrics.
+        FitContentToWorkingArea(new Size(int.MaxValue / 2, int.MaxValue / 2));
+        foreach (Control child in Descendants(container))
+            _contentMetrics.Remove(child);
     }
 
     // Keep absolute, uncompressed metrics: refreshes and display-picker changes
