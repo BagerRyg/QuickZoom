@@ -195,6 +195,10 @@ The interface currently supports English (`en`), Danish (`da`), Swedish (`sv`), 
 
 To add a language, copy `en.json`, translate its values while preserving keys and format placeholders, and update its `$LanguageTag`, `$NativeName`, `$FormattingCulture`, and `$TextDirection` metadata. Add the language to `UiLanguage` in [`UiText.cs`](src/QuickZoom/UiText.cs) and the file-code mapping in [`LocalizationManager.cs`](src/QuickZoom/LocalizationManager.cs). Run the release checks to validate locale parity and UI behaviour.
 
+## Acknowledgements
+
+QuickZoom is developed and maintained by BagerRyg with assistance from OpenAI Codex.
+
 ## License
 
 QuickZoom is licensed under the [GNU General Public License v3.0](LICENSE).
