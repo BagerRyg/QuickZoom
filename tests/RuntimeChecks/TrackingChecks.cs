@@ -14,6 +14,7 @@ internal static class TrackingChecks
         object? Call(string name, params object?[] values) => type.GetMethod(name, Instance)!.Invoke(controller, values);
         bool WantsKeyboard() => (bool)type.GetProperty("WantsKeyboard", Instance)!.GetValue(controller)!;
         bool Active() => (bool)type.GetProperty("KeyboardActive", Instance)!.GetValue(controller)!;
+        bool CenterCaret() => (bool)type.GetProperty("CenterCaret", Instance)!.GetValue(controller)!;
         void Mode(int value) => type.GetProperty("Mode", Instance)!.SetValue(controller, Enum.ToObject(modeType, value));
         object Sample(long at, Rectangle? caret, Rectangle? focus = null, int app = 1) =>
             Activator.CreateInstance(snapshotType, [new IntPtr(app), at, caret, focus])!;
@@ -25,7 +26,10 @@ internal static class TrackingChecks
         Call("ObserveKeyboard", Keys.A, 200L);
         Check(WantsKeyboard(), "typing requests fresh keyboard geometry");
         Point typed = Resolve(mouse, 220, Sample(210, caret));
-        Check(Active() && typed == new Point(501, 410), "typing switches to a fresh caret");
+        Check(Active() && CenterCaret() && typed == new Point(501, 410), "typing switches to a fresh caret");
+        Call("ObservePointer", new Point(110, 100), 0x200, 240L, 6);
+        Check(Resolve(mouse, 250, Sample(245, null, new Rectangle(350, 200, 500, 300))) == typed && CenterCaret(),
+            "small hand drift and a focus-only sample from the editor keep the caret");
         Check(Resolve(mouse, 9000) == typed && Active(), "reading pauses and missing providers keep the view still");
         Call("ObservePointer", new Point(103, 102), 0x200, 9010L, 6);
         Check(Resolve(new Point(103, 102), 9011) == typed, "small pointer tremor does not steal typing focus");
@@ -45,10 +49,16 @@ internal static class TrackingChecks
         Call("ObserveKeyboard", Keys.Tab, 9300L);
         var button = new Rectangle(600, 300, 100, 32);
         Point focused = Resolve(mouse, 9320, Sample(9310, null, button));
-        Check(Active() && button.Contains(focused), "Tab follows the focused control when there is no caret");
+        Check(Active() && !CenterCaret() && button.Contains(focused), "Tab follows the focused control when there is no caret");
         Check(Resolve(mouse, 9400, Sample(9390, caret), app: 2) == focused,
             "foreground changes reject geometry from the previous app");
         Check(Resolve(mouse, 9420, Sample(9410, caret, app: 2), app: 2) == typed, "fresh foreground geometry is accepted");
+        Call("ObserveKeyboard", Keys.B, 9450L);
+        Call("ObservePointer", new Point(200, 100), 0x200, 9460L, 6);
+        Check(!WantsKeyboard(), "deliberate movement still takes over during typing");
+        Call("ObserveKeyboard", Keys.C, 9500L);
+        Call("ObservePointer", new Point(200, 100), 0x20A, 9510L, 6);
+        Check(!WantsKeyboard(), "scrolling immediately returns control to the pointer");
 
         Call("Reset"); Mode(1);
         Resolve(mouse, 100);
@@ -74,17 +84,33 @@ internal static class TrackingChecks
         Check((int)type.GetProperty("SelectionDirection", Instance)!.GetValue(controller)! == -1,
             "leftward selection supplies the active-end fallback direction");
 
-        Rectangle Keep(Rectangle bounds, Size size, Rectangle target, Rectangle? previous) =>
-            (Rectangle)type.GetMethod("KeepVisible", Static)!.Invoke(null, [bounds, size, target, previous])!;
+        Rectangle Keep(Rectangle bounds, Size size, Rectangle target, Rectangle? previous, bool center = false) =>
+            (Rectangle)type.GetMethod("KeepVisible", Static)!.Invoke(null, [bounds, size, target, previous, center])!;
         var screen = new Rectangle(0, 0, 1920, 1080);
         var view = new Rectangle(300, 200, 480, 270);
-        Check(Keep(screen, view.Size, caret, view) == view, "typing inside the comfort area does not pan");
+        Check(Keep(screen, view.Size, caret, view) == view, "ordinary focus inside the comfort area does not pan");
         Rectangle panned = Keep(screen, view.Size, new Rectangle(770, 400, 2, 20), view);
-        Check(panned.Left > view.Left && panned.Top == view.Top, "edge typing pans only the required axis");
+        Check(panned.Left > view.Left && panned.Top == view.Top, "edge focus pans only the required axis");
         Check(Keep(screen, view.Size, screen, view) == view, "large document focus never jumps to its centre");
         var negativeScreen = new Rectangle(-1920, -1080, 1920, 1080);
         Rectangle negative = Keep(negativeScreen, view.Size, new Rectangle(-1919, -1079, 1, 20), null);
         Check(negativeScreen.Contains(negative) && negative.Contains(-1919, -1079), "viewport clamps at negative monitor coordinates");
+        foreach (Size size in new[] { view.Size, new Size(121, 67), new Size(640, 52), new Size(15, 9) })
+        {
+            Rectangle previous = new(Point.Empty, size);
+            foreach (var next in new[] { caret, new Rectangle(860, 400, 1, 20), new Rectangle(400, 425, 1, 20) })
+            {
+                Rectangle frame = Keep(screen, size, next, previous, center: true);
+                Check(Math.Abs(frame.Left + size.Width / 2 - (next.Left + next.Width / 2)) <= size.Width / 16 &&
+                    Math.Abs(frame.Top + size.Height / 2 - (next.Top + next.Height / 2)) <= size.Height / 16 &&
+                    screen.Contains(frame), $"typing and line wrapping stay near the centre at {size}");
+                previous = frame;
+            }
+        }
+        Check(Keep(screen, view.Size, new Rectangle(548, 325, 1, 20), view, center: true) == view,
+            "small movements near the centre do not shake the view");
+        Rectangle edge = Keep(negativeScreen, view.Size, new Rectangle(-2, -20, 1, 20), view, center: true);
+        Check(negativeScreen.Contains(edge) && edge.Contains(-2, -10), "automatic typing stays visible at a monitor edge");
         Type reader = assembly.GetType("QuickZoom.FocusGeometryReader", true)!;
         object? Bounds(double[] values) => reader.GetMethod("Bounds", Static)!.Invoke(null, [values]);
         Check(Bounds([double.NaN, 0, 1, 10]) == null && Bounds([0, 0, 1, 0]) == null &&

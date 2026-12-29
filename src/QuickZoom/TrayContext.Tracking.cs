@@ -80,7 +80,7 @@ internal sealed partial class TrayContext
         if (_tracking.Target is Rectangle target && target.IntersectsWith(bounds))
         {
             Rectangle? previous = _trackingViewports.TryGetValue(bounds, out Rectangle cached) ? cached : source;
-            source = TrackingController.KeepVisible(bounds, source.Size, Rectangle.Intersect(bounds, target), previous);
+            source = TrackingController.KeepVisible(bounds, source.Size, Rectangle.Intersect(bounds, target), previous, _tracking.CenterCaret);
         }
         _trackingViewports[bounds] = source;
         return new RECT { left = source.Left, top = source.Top, right = source.Right, bottom = source.Bottom };
@@ -90,7 +90,7 @@ internal sealed partial class TrayContext
     {
         if (_tracking.Target is Rectangle target && target.IntersectsWith(screen))
         {
-            Rectangle source = TrackingController.KeepVisible(screen, viewport, target, _overlayTrackingViewport);
+            Rectangle source = TrackingController.KeepVisible(screen, viewport, target, _overlayTrackingViewport, _tracking.CenterCaret);
             _overlayTrackingViewport = source;
             return new Point(source.Left + source.Width / 2, source.Top + source.Height / 2);
         }

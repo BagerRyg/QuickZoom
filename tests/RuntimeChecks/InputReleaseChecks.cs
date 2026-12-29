@@ -264,6 +264,54 @@ internal static class InputReleaseChecks
                     throw new Exception("Magnification did not reset after the final inversion.");
             }
             Check(clicks.Count == 0, "100 Mouse 4 zoom and middle-click cycles defer native work and never navigate");
+
+            Mode("Both");
+            Set("_enableKey", Keys.Menu);
+            Set("_zoomMode", Enum.Parse(type.GetField("_zoomMode", Instance)!.FieldType, "Fullscreen"));
+            Set("_zoomPercent", 200);
+            string ZoomMode() => Get<object>("_zoomMode").ToString()!;
+            int beforeSwitch = starts;
+            bool released = false;
+            Set("_initializeMagnification", (Func<bool>)(() =>
+            {
+                // Native work may pump a key-up before it returns.
+                if (starts++ == beforeSwitch) released = Send(Keys.Z, true) == (IntPtr)1;
+                return false;
+            }));
+            Send(Keys.LMenu, false);
+            Check(Send(Keys.Z, false) == (IntPtr)1 && Send(Keys.Z, false) == (IntPtr)1 &&
+                starts == beforeSwitch && ZoomMode() == "Fullscreen",
+                "Alt+Z and its repeat return before changing the magnifier");
+            Application.DoEvents();
+            Check(released && !Get<bool>("_zoomModeCycleKeyPressed") &&
+                starts == beforeSwitch + 1 && ZoomMode() == "Docked",
+                "a Z release during the switch is consumed and clears the held key");
+            Check(Send(Keys.Z, false) == (IntPtr)1 && Send(Keys.LMenu, true) == (IntPtr)1 &&
+                Send(Keys.Z, true) == (IntPtr)1 && ZoomMode() == "Docked",
+                "a second Alt+Z works even when Alt is released first");
+            Application.DoEvents();
+            Check(ZoomMode() == "Lens" && Get<int>("_zoomPercent") == 200,
+                "the second press reaches Lens without changing zoom");
+
+            Send(Keys.LMenu, false);
+            Check(Mouse(0x201, 0) && Mouse(0x204, 0) && Mouse(0x202, 0) && Mouse(0x205, 0) &&
+                ZoomMode() == "Lens" && starts == beforeSwitch + 2,
+                "the mouse mode shortcut also defers the switch");
+            Send(Keys.LMenu, true);
+            Application.DoEvents();
+            Check(ZoomMode() == "Fullscreen", "the mouse shortcut completes the mode cycle");
+            Send(Keys.LMenu, false);
+            for (int i = 0; i < 2; i++)
+            {
+                Send(Keys.Z, false);
+                Send(Keys.Z, true);
+            }
+            Mouse(0x20A, 120);
+            Send(Keys.LMenu, true);
+            Application.DoEvents();
+            Check(ZoomMode() == "Lens" && starts == beforeSwitch + 4 && Get<int>("_zoomPercent") == 246,
+                "two rapid mode presses and wheel zoom apply together once");
+
             Set("_suppressShortcutKeystrokes", false);
             Set("_enableKey", Keys.ControlKey);
             Set("_invertKey", Keys.XButton1);

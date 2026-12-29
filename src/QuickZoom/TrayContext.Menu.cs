@@ -824,7 +824,7 @@ internal sealed partial class TrayContext
         }
     }
 
-    private void SetZoomModeFromTray(ZoomMode mode)
+    private void SetZoomModeFromTray(ZoomMode mode, int? zoomTarget = null)
     {
         ResetExitConfirmation();
         if (_zoomMode == mode)
@@ -838,22 +838,11 @@ internal sealed partial class TrayContext
         KeepTrayPopupOpenForOverlayActivation();
 
         SaveSettings();
-        ApplyTransformCurrentPoint();
+        if (zoomTarget.HasValue) ApplyZoomTarget(zoomTarget.Value, effectChanged: true);
+        else ApplyTransformCurrentPoint();
         UpdateFollowTimerState();
         RebuildSettingsPage(SettingsPage.Zoom);
         UpdateTrayPopupState();
-    }
-
-    private void CycleZoomModeShortcut()
-    {
-        ZoomMode nextMode = _zoomMode switch
-        {
-            ZoomMode.Fullscreen => ZoomMode.Docked,
-            ZoomMode.Docked => ZoomMode.Lens,
-            _ => ZoomMode.Fullscreen
-        };
-
-        SetZoomModeFromTray(nextMode);
     }
 
     private void KeepTrayPopupOpenForOverlayActivation()

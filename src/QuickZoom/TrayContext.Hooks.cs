@@ -37,6 +37,7 @@ internal sealed partial class TrayContext
     private Keys _heldActivationButton;
     private bool _activationButtonUsed;
     private int? _pendingZoomPercent;
+    private ZoomMode? _pendingZoomMode;
     private bool _pendingInvertToggle;
     private bool _magnifierUpdatePosted;
 
@@ -362,7 +363,7 @@ internal sealed partial class TrayContext
                 if (!_zoomModeCycleKeyPressed)
                 {
                     _zoomModeCycleKeyPressed = true;
-                    CycleZoomModeShortcut();
+                    QueueZoomModeCycle();
                 }
 
                 MarkEnableKeyUsedByQuickZoom();
@@ -582,8 +583,7 @@ internal sealed partial class TrayContext
     private void ResetTrackedModifierKeys()
     {
         ResetMouseActivation();
-        _pendingZoomPercent = null;
-        _pendingInvertToggle = false;
+        ClearPendingMagnifierUpdate();
         _pressedEnableKeys.Clear();
         _pressedControlKeys.Clear();
         _enableKeyPressed = false;
@@ -832,7 +832,7 @@ internal sealed partial class TrayContext
             {
                 _zoomModeMouseChordTriggered = true;
                 MarkEnableKeyUsedByQuickZoom();
-                CycleZoomModeShortcut();
+                QueueZoomModeCycle();
                 suppress = true;
             }
         }
@@ -856,6 +856,25 @@ internal sealed partial class TrayContext
         return suppress;
     }
 
+    private void QueueZoomModeCycle()
+    {
+        // Count distinct presses even when several arrive before the dispatcher runs.
+        _pendingZoomMode = (_pendingZoomMode ?? _zoomMode) switch
+        {
+            ZoomMode.Fullscreen => ZoomMode.Docked,
+            ZoomMode.Docked => ZoomMode.Lens,
+            _ => ZoomMode.Fullscreen
+        };
+        QueueMagnifierUpdate();
+    }
+
+    private void ClearPendingMagnifierUpdate()
+    {
+        _pendingZoomPercent = null;
+        _pendingZoomMode = null;
+        _pendingInvertToggle = false;
+    }
+
     // Hooks and the dispatcher share a thread. Always post, even on that thread:
     // magnifier startup, teardown and cursor restoration must run after the hook returns.
     private void QueueMagnifierUpdate(int detents = 0, bool invert = false)
@@ -866,7 +885,8 @@ internal sealed partial class TrayContext
             _pendingZoomPercent = Math.Clamp(start + detents * _stepPercent, MinPercent, _maxPercent);
         }
         _pendingInvertToggle ^= invert;
-        if (_magnifierUpdatePosted || _runtimeStopped || (!_pendingZoomPercent.HasValue && !_pendingInvertToggle))
+        if (_magnifierUpdatePosted || _runtimeStopped ||
+            (!_pendingZoomPercent.HasValue && !_pendingZoomMode.HasValue && !_pendingInvertToggle))
             return;
 
         _magnifierUpdatePosted = true;
@@ -874,8 +894,7 @@ internal sealed partial class TrayContext
         catch
         {
             _magnifierUpdatePosted = false;
-            _pendingZoomPercent = null;
-            _pendingInvertToggle = false;
+            ClearPendingMagnifierUpdate();
             throw;
         }
     }
@@ -883,15 +902,21 @@ internal sealed partial class TrayContext
     private void ApplyPendingMagnifierUpdate()
     {
         int? target = _enabled ? _pendingZoomPercent : null;
+        ZoomMode? mode = _pendingZoomMode;
         bool invert = _invertEnabled && _pendingInvertToggle;
-        _pendingZoomPercent = null;
-        _pendingInvertToggle = false;
+        ClearPendingMagnifierUpdate();
         try
         {
-            if (_runtimeStopped || (!target.HasValue && !invert)) return;
-            ResetExitConfirmation();
+            if (_runtimeStopped) return;
             if (invert) _invertColors = !_invertColors;
-            if (target.HasValue) ApplyZoomTarget(Math.Min(target.Value, _maxPercent), invert);
+            if (mode.HasValue && mode.Value != _zoomMode)
+            {
+                SetZoomModeFromTray(mode.Value, target);
+                return;
+            }
+            if (!target.HasValue && !invert) return;
+            ResetExitConfirmation();
+            if (target.HasValue) ApplyZoomTarget(target.Value, invert);
             else ApplyTransformCurrentPoint();
 
             if (invert)
@@ -905,17 +930,18 @@ internal sealed partial class TrayContext
         {
             // Native calls can pump messages. Drain any new input in a later pass.
             _magnifierUpdatePosted = false;
-            if (_pendingZoomPercent.HasValue || _pendingInvertToggle) QueueMagnifierUpdate();
+            QueueMagnifierUpdate();
         }
     }
 
-    private void ApplyZoomTarget(int newTarget, bool invertChanged)
+    private void ApplyZoomTarget(int newTarget, bool effectChanged)
     {
+        newTarget = Math.Min(newTarget, _maxPercent);
         if (_smoothZoom && AccessibilityPreferences.AnimationsEnabled && newTarget != _zoomPercent)
         {
             bool starting = _zoomPercent <= 100 && newTarget > 100;
             if (starting) _zoomPercent = 101;
-            if (starting || invertChanged) ApplyTransformCurrentPoint();
+            if (starting || effectChanged) ApplyTransformCurrentPoint();
 
             if (GetCursorPos(out var animPt))
             {

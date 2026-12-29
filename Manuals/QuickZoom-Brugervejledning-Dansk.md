@@ -163,7 +163,7 @@ Linse og Fastgjort bruger den skærm, hvor det fulgte punkt befinder sig. Skærm
 
 **Tekstmarkøren** er den blinkende streg, der viser, hvor det næste bogstav bliver indsat. **Tastaturfokus** betyder den knap, det felt eller andet element, der modtager din næste handling fra tastaturet.
 
-QuickZoom holder som regel visningen i ro, mens du læser eller skriver inden for det synlige område. Udsnittet flyttes, når tekstmarkøren nærmer sig kanten. Det kræver, at det andet program giver brugbare oplysninger om positionen. Nogle programmer, spil, fjernskriveborde og særligt udformede felter gør ikke det. Virker følgning ikke i et bestemt program, kan du flytte musen i Automatisk eller vælge Kun mus.
+Når du vælger **Automatisk**, holder QuickZoom tekstmarkøren tæt på midten af det forstørrede udsnit, mens du skriver. Udsnittet står stille ved små bevægelser omkring midten. Tæt på en skærmkant kan tekstmarkøren være lidt længere fra midten, så udsnittet bliver på skærmen. Nogle programmer, spil, fjernskriveborde og særligt udformede felter oplyser ikke tekstmarkørens position. I så fald kan du flytte musen i Automatisk eller vælge Kun mus.
 
 ### Hold en tekst stille, mens du læser
 

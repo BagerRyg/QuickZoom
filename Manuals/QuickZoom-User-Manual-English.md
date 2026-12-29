@@ -163,7 +163,7 @@ Open **Follow** in the tray menu, or **Settings → Mouse → Follow**. Followin
 
 The **text insertion point**, also called the **caret**, is the blinking mark showing where your next typed character will appear. **Keyboard focus** means the button, box, or other control that will receive your next keyboard action.
 
-QuickZoom generally keeps the view steady while you read or type within the visible area. It moves as the typing position approaches the edge. It depends on the other app supplying usable position information; some apps, games, remote sessions, and custom controls may not do so. If following does not work in one app, move the mouse in Automatic mode or select Mouse only.
+In **Automatic** mode, QuickZoom keeps the caret near the centre of the enlarged view as you type. Small movements near the centre leave the view steady. Near a screen edge, the caret may be off-centre so the view stays on screen. Some apps, games, remote sessions and custom controls do not report the caret position. In that case, move the mouse in Automatic mode or select Mouse only.
 
 ### Keep a passage still while reading
 

@@ -1416,7 +1416,6 @@ internal sealed partial class TrayContext
     {
         Point anchorPoint = new(pt.X, pt.Y);
         Rectangle bounds;
-        bool relativeToVirtualScreen = false;
 
         if (selectedScreens.Count == 1)
         {
@@ -1436,20 +1435,18 @@ internal sealed partial class TrayContext
         }
         else
         {
-            // Fullscreen offsets are relative to the primary monitor, so when we
-            // want to roam the entire desktop we must first clamp against the
-            // virtual screen and then translate that source position back into
-            // primary-monitor-relative offsets.
-            bounds = SystemInformation.VirtualScreen;
-            relativeToVirtualScreen = true;
+            // The virtual desktop's center can be in a monitor gap. Frame the
+            // caret on the display where the user is editing instead.
+            bounds = _tracking.CenterCaret ? Screen.FromPoint(anchorPoint).Bounds : SystemInformation.VirtualScreen;
         }
 
         RECT rect = BuildSourceRect(bounds, anchorPoint, mag);
         int xOffset = rect.left;
         int yOffset = rect.top;
 
-        if (relativeToVirtualScreen)
+        if (selectedScreens.Count > 1)
         {
+            // Fullscreen offsets are relative to the primary monitor.
             xOffset -= (int)Math.Round(bounds.Left / mag);
             yOffset -= (int)Math.Round(bounds.Top / mag);
         }

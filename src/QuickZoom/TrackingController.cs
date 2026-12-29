@@ -18,6 +18,8 @@ internal sealed class TrackingController
 {
     private bool _keyboardIntent;
     private long _intentStarted;
+    private long _lastKeyboardTick;
+    private bool _hasCaret;
     private Point? _mouseOrigin;
     private Point? _mousePosition;
     private int _pressedButtons;
@@ -29,6 +31,7 @@ internal sealed class TrackingController
     internal bool WantsKeyboard => Mode == TrackingMode.KeyboardAndTyping ||
                                    Mode == TrackingMode.Automatic && _keyboardIntent;
     internal bool KeyboardActive { get; private set; }
+    internal bool CenterCaret => Mode == TrackingMode.Automatic && KeyboardActive && _hasCaret;
     internal Rectangle? Target => KeyboardActive ? _target : null;
     internal int SelectionDirection { get; private set; } = 1;
 
@@ -36,6 +39,8 @@ internal sealed class TrackingController
     {
         _keyboardIntent = false;
         _intentStarted = 0;
+        _lastKeyboardTick = 0;
+        _hasCaret = false;
         _mouseOrigin = null;
         _mousePosition = null;
         _pressedButtons = 0;
@@ -52,9 +57,10 @@ internal sealed class TrackingController
         if (!_keyboardIntent)
         {
             _intentStarted = now;
-            _mouseOrigin = _mousePosition;
+            _mouseOrigin = _mousePosition ?? _mouseOrigin;
         }
         _keyboardIntent = true;
+        _lastKeyboardTick = now;
         SelectionDirection = key is Keys.Left or Keys.Up or Keys.Home or Keys.PageUp or Keys.Back ? -1 : 1;
     }
 
@@ -81,6 +87,8 @@ internal sealed class TrackingController
         if (message is 0x202 or 0x205 or 0x208 or 0x20C) _pressedButtons &= ~button;
         if (Mode == TrackingMode.KeyboardAndTyping && button == 0 && _pressedButtons == 0) return;
 
+        // Allow a little hand drift while typing. Clicks and scrolling still take over immediately.
+        if (_keyboardIntent && now - _lastKeyboardTick < 350) movementThreshold *= 3;
         long dx = point.X - (long)_mouseOrigin.Value.X;
         long dy = point.Y - (long)_mouseOrigin.Value.Y;
         bool deliberate = button != 0 || message is 0x20A or 0x20E || _pressedButtons != 0 ||
@@ -98,6 +106,7 @@ internal sealed class TrackingController
         if (_foreground != foreground)
         {
             _foreground = foreground;
+            _hasCaret = false;
             // A delayed result from the previous app must not move the new view.
             _intentStarted = Math.Max(_intentStarted, now);
         }
@@ -105,6 +114,7 @@ internal sealed class TrackingController
         if (!WantsKeyboard)
         {
             KeyboardActive = false;
+            _hasCaret = false;
             _target = null;
             _anchor = mouse;
             return mouse;
@@ -116,6 +126,11 @@ internal sealed class TrackingController
             Rectangle? target = sample.Caret ?? sample.Focus;
             if (target is Rectangle rect && rect.Width > 0 && rect.Height > 0)
             {
+                // Some editors intermittently report only the surrounding text box.
+                if (CenterCaret && !sample.Caret.HasValue && _anchor is Point last && rect.Contains(last))
+                    return last;
+
+                _hasCaret = sample.Caret.HasValue;
                 _target = rect;
                 // A large document is not a useful point to centre on. Keep the
                 // nearest visible part instead of jumping to the document centre.
@@ -132,7 +147,7 @@ internal sealed class TrackingController
         return _anchor ?? mouse;
     }
 
-    internal static Rectangle KeepVisible(Rectangle bounds, Size viewport, Rectangle target, Rectangle? previous)
+    internal static Rectangle KeepVisible(Rectangle bounds, Size viewport, Rectangle target, Rectangle? previous, bool centerCaret)
     {
         int width = Math.Clamp(viewport.Width, 1, bounds.Width);
         int height = Math.Clamp(viewport.Height, 1, bounds.Height);
@@ -142,8 +157,17 @@ internal sealed class TrackingController
         return new Rectangle(Math.Clamp(x, bounds.Left, bounds.Right - width),
             Math.Clamp(y, bounds.Top, bounds.Bottom - height), width, height);
 
-        static int Adjust(int origin, int length, int first, int last)
+        int Adjust(int origin, int length, int first, int last)
         {
+            if (centerCaret)
+            {
+                // Keep the insertion point in the middle eighth. Move only as far
+                // as necessary so tiny caret changes don't shake the view.
+                int centered = first + (last - first) / 2 - length / 2;
+                int slack = Math.Clamp((length - (last - first)) / 2, 0, length / 16);
+                return Math.Clamp(origin, centered - slack, centered + slack);
+            }
+
             int margin = Math.Max(1, length / 6);
             if (last - first > length - margin * 2)
             {

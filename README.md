@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BagerRyg/QuickZoom/releases/latest"><img src="https://img.shields.io/badge/version-3.4.0-6ee08f?style=for-the-badge" alt="Version 3.4.0"></a>
+  <a href="https://github.com/BagerRyg/QuickZoom/releases/latest"><img src="https://img.shields.io/badge/version-3.4.1-6ee08f?style=for-the-badge" alt="Version 3.4.1"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-64748b?style=for-the-badge" alt="Windows 10 and Windows 11 x64">
   <img src="https://img.shields.io/badge/runtime-.NET%2010-512bd4?style=for-the-badge" alt=".NET 10">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=for-the-badge" alt="GPLv3 license"></a>
@@ -26,7 +26,7 @@
   <a href="https://dev.ryg.dk/quickzoom/">Website</a>
 </p>
 
-QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.4.0 uses internal build 358.**
+QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.4.1 uses internal build 360.**
 
 ## Get started
 
@@ -94,7 +94,7 @@ Existing Build 354 captures in English and Danish, all using the dark theme. Cli
 | **Lens** | Shows a floating magnified area around the followed point. Choose Rectangle, Square, or Round and a width from 100 to 1400 px. |
 | **Docked** | Shows an enlarged tile at the top, bottom, left, or right of the screen. Set its size to 10–50% of the screen; it can move to the opposite edge to avoid covering the followed point. |
 
-All modes support **Automatic**, **Mouse only**, and **Keyboard and typing** following. Automatic follows typing and keyboard navigation, then returns to the pointer after deliberate mouse activity. **Pause following** freezes the view without forgetting the selected mode. Choosing a Follow mode resumes following.
+All modes support **Automatic**, **Mouse only**, and **Keyboard and typing** following. Automatic keeps the typing cursor near the centre of the magnified view, follows keyboard navigation, and returns to the pointer after deliberate mouse activity. **Pause following** freezes the view without forgetting the selected mode. Choosing a Follow mode resumes following.
 
 Lens and Docked use the screen containing the followed point; Fullscreen display selection does not restrict them. Following a text caret or focused control depends on that application's Windows accessibility information. If an app does not provide a usable position, use Mouse only to position the view yourself.
 
