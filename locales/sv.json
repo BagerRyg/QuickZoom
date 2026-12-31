@@ -1,4 +1,9 @@
 {
+  "Error.EmergencyStalled": "QuickZoom svarar inte. Vill du tvinga programmet att avslutas? Osparade inställningar kan gå förlorade.",
+  "Error.EmergencyUnavailable": "Windows kunde inte registrera kortkommandot för nödavslutning. Använd Avsluta i meddelandefältet.",
+  "Settings.EmergencyExit": "Nödavslutning",
+  "Settings.EmergencyExitHelp": "Ctrl+Shift+F11 avslutar QuickZoom och tar bort effekterna även om meddelandefältet inte är tillgängligt.",
+  "Settings.SearchAliases.EmergencyExit": "nödstopp avsluta Ctrl Shift F11",
   "Tray.FollowHelp.Automatic": "Växlar mellan mus och inmatning",
   "Tray.FollowHelp.MouseOnly": "Följer muspekaren",
   "Tray.FollowHelp.KeyboardAndTyping": "Följer inmatning och tangentbordsfokus",

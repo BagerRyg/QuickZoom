@@ -848,12 +848,6 @@ internal sealed partial class TrayContext
             _useFullscreenBackend = false;
             ResetFullscreenFrameCache();
             _monitorLayoutDirty = true;
-
-            // Cursor reset is only needed for fullscreen magnification transitions.
-            if (wasFullscreenBackend && !_runtimeStopped)
-            {
-                RestoreSystemCursorScheme();
-            }
         }
     }
 

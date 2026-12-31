@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
@@ -11,7 +10,6 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Xml;
 using System.Xml.Linq;
-using Microsoft.Win32;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
@@ -35,14 +33,6 @@ internal static class Program
     private const string SetupFlag = "-setup";
     private const string LongSetupFlag = "--setup";
     private const int StartupTaskPriority = 3;
-    private static readonly string[] LegacyStartupTaskNames =
-    [
-        "QuickZoom Startup",
-        "QuickZoom Startup (Legacy)",
-        "QuickZoom Elevated Startup",
-        "QuickZoom 2 Startup",
-        "QuickZoom2 Startup"
-    ];
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     [DllImport("user32.dll")]
@@ -197,7 +187,7 @@ internal static class Program
 
         if (shouldInstallSetupStartupTask)
         {
-            Environment.ExitCode = TryInstallStartupTaskForSetup(exePath, startupTaskUser) ? 0 : 1;
+            Environment.ExitCode = TryInstallStartupTaskForSetup(startupTaskUser) ? 0 : 1;
             return;
         }
 
@@ -271,15 +261,9 @@ internal static class Program
 
     private static void InitializeStartupMaintenance(string? exePath)
     {
-        bool isAdmin = IsRunningAsAdministrator();
-        _ = Task.Run(() =>
-        {
-            if (!StartupTaskService.IsReadyForCurrentBuild(out _)) return;
-            TryCleanupLegacyUserStartupEntries(exePath);
-            if (isAdmin) TryCleanupLegacyScheduledTasks();
-        });
-
-        if (isAdmin && InstalledAppService.IsManagedInstallPath(exePath) &&
+        // A filename, Run value or task label cannot establish ownership.
+        // Leave legacy startup entries to the user who created them.
+        if (IsRunningAsAdministrator() && InstalledAppService.IsManagedInstallPath(exePath) &&
             InstalledAppService.NeedsSecureInstallMigration(exePath))
         {
             if (TryInstallElevatedScheduledTask(out string migratedExePath, out string? migrationError))
@@ -546,11 +530,10 @@ internal static class Program
 
         if (!TryRegisterElevatedStartupTask(installedExePath, targetUser: null, out errorMessage) ||
             !InstalledAppService.TryCommitInstalledPayload(installedExePath, out errorMessage)) return false;
-        TryCleanupLegacyScheduledTasks();
         return true;
     }
 
-    private static bool TryInstallStartupTaskForSetup(string? sourceExePath, string? targetUser)
+    private static bool TryInstallStartupTaskForSetup(string? targetUser)
     {
         if (!IsRunningAsAdministrator())
         {
@@ -583,9 +566,6 @@ internal static class Program
                 ErrorLog.Write("FirstRunSetup.Startup", errorMessage ?? "Could not commit the managed install.");
                 return false;
             }
-
-            TryCleanupLegacyUserStartupEntries(sourceExePath);
-            TryCleanupLegacyScheduledTasks();
 
             bool ready = StartupTaskService.WaitUntilReady(installedExePath, targetUser);
             ErrorLog.Write(
@@ -1333,344 +1313,5 @@ internal static class Program
     private static void LogFatalException(string source, Exception? exception)
     {
         ErrorLog.WriteCrash(source, exception);
-    }
-
-    private static void TryCleanupLegacyUserStartupEntries(string? currentExePath)
-    {
-        try
-        {
-            LocalStorage.RunAsUser(() => RemoveLegacyRunEntries(currentExePath));
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.Write("StartupCleanup.Run", ex);
-        }
-
-        try
-        {
-            LocalStorage.RunAsUser(() => RemoveLegacyStartupFolderEntries(currentExePath));
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.Write("StartupCleanup.StartupFolder", ex);
-        }
-    }
-
-    private static void RemoveLegacyRunEntries(string? currentExePath)
-    {
-        using RegistryKey? runKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
-        if (runKey == null)
-        {
-            return;
-        }
-
-        foreach (string valueName in runKey.GetValueNames())
-        {
-            string? valueData = runKey.GetValue(valueName)?.ToString();
-            if (!LooksLikeQuickZoomStartupReference(valueName, valueData))
-            {
-                continue;
-            }
-
-            if (ReferencePointsToCurrentExecutable(valueData, currentExePath))
-            {
-                continue;
-            }
-
-            runKey.DeleteValue(valueName, throwOnMissingValue: false);
-            ErrorLog.Write("StartupCleanup.Run", "Removed legacy HKCU Run entry: " + valueName);
-        }
-    }
-
-    private static void RemoveLegacyStartupFolderEntries(string? currentExePath)
-    {
-        string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-        if (string.IsNullOrWhiteSpace(startupFolder))
-        {
-            return;
-        }
-
-        LocalStorage.RequireLocalPath(startupFolder);
-        if (!Directory.Exists(startupFolder)) return;
-
-        foreach (string candidatePath in Directory.EnumerateFiles(startupFolder))
-        {
-            if (!LooksLikeQuickZoomStartupFile(candidatePath))
-            {
-                continue;
-            }
-
-            if (ReferencePointsToCurrentExecutable(candidatePath, currentExePath))
-            {
-                continue;
-            }
-
-            LocalStorage.RequireLocalPath(candidatePath);
-            File.Delete(candidatePath);
-            ErrorLog.Write("StartupCleanup.StartupFolder", "Removed legacy Startup-folder entry: " + candidatePath);
-        }
-    }
-
-    private static void TryCleanupLegacyScheduledTasks()
-    {
-        foreach (string taskName in GetQuickZoomTaskNames())
-        {
-            try
-            {
-                if (string.Equals(taskName, StartupTaskService.ElevatedStartupTaskName, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (!ScheduledTaskReferencesQuickZoom(taskName))
-                {
-                    ErrorLog.Write("StartupCleanup.Task", "Skipped scheduled task cleanup because the task does not point to QuickZoom: " + taskName);
-                    continue;
-                }
-
-                if (DeleteScheduledTask(taskName))
-                {
-                    ErrorLog.Write("StartupCleanup.Task", "Removed legacy scheduled task: " + taskName);
-                }
-            }
-            catch (Exception ex)
-            {
-                ErrorLog.Write("StartupCleanup.Task", "Could not remove legacy scheduled task '" + taskName + "'. " + ex.Message);
-            }
-        }
-    }
-
-    private static IEnumerable<string> GetQuickZoomTaskNames()
-    {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string knownName in LegacyStartupTaskNames)
-        {
-            names.Add(knownName);
-        }
-
-        try
-        {
-            foreach (string taskName in QueryScheduledTaskNamesContainingQuickZoom())
-            {
-                names.Add(taskName);
-            }
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.Write("StartupCleanup.Task", "Could not enumerate scheduled tasks. " + ex.Message);
-        }
-
-        return names;
-    }
-
-    private static bool ScheduledTaskReferencesQuickZoom(string taskName)
-    {
-        StartupTaskInfo info = StartupTaskService.QueryTask(taskName);
-        if (info.Status is StartupTaskStatus.Missing or StartupTaskStatus.Unknown)
-        {
-            return false;
-        }
-
-        return IsQuickZoomExecutableReference(info.ExecutePath) ||
-               IsQuickZoomExecutableReference(info.Arguments) ||
-               (!string.IsNullOrWhiteSpace(info.Details) &&
-                info.Details.IndexOf("QuickZoom.exe", StringComparison.OrdinalIgnoreCase) >= 0);
-    }
-
-    private static IEnumerable<string> QueryScheduledTaskNamesContainingQuickZoom()
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
-            Arguments = "/Query /FO CSV /NH",
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
-        using Process? process = Process.Start(startInfo);
-        if (process == null)
-        {
-            yield break;
-        }
-
-        if (!ProcessOutput.TryRead(process, 5000, out string output, out _))
-        {
-            yield break;
-        }
-
-        foreach (string line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            string taskName = ParseFirstCsvField(line).TrimStart('\\');
-            if (taskName.IndexOf("QuickZoom", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                yield return taskName;
-            }
-        }
-    }
-
-    private static string ParseFirstCsvField(string line)
-    {
-        if (string.IsNullOrWhiteSpace(line))
-        {
-            return string.Empty;
-        }
-
-        if (line[0] != '"')
-        {
-            int commaIndex = line.IndexOf(',');
-            return commaIndex >= 0 ? line[..commaIndex] : line;
-        }
-
-        var sb = new StringBuilder();
-        for (int i = 1; i < line.Length; i++)
-        {
-            if (line[i] == '"' && i + 1 < line.Length && line[i + 1] == '"')
-            {
-                sb.Append('"');
-                i++;
-                continue;
-            }
-
-            if (line[i] == '"')
-            {
-                break;
-            }
-
-            sb.Append(line[i]);
-        }
-
-        return sb.ToString();
-    }
-
-    private static bool DeleteScheduledTask(string taskName)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
-            Arguments = "/Delete /TN " + QuoteArgument(taskName) + " /F",
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
-        using Process? process = Process.Start(startInfo);
-        if (process == null)
-        {
-            return false;
-        }
-
-        if (!ProcessOutput.TryRead(process, 4000, out string output, out string error))
-        {
-            ErrorLog.Write("StartupCleanup.Task", "Timed out while deleting scheduled task '" + taskName + "'.");
-            return false;
-        }
-
-        bool success = process.ExitCode == 0;
-        if (!success && LooksLikeMissingScheduledTask(output + Environment.NewLine + error))
-        {
-            return false;
-        }
-
-        if (!success && !string.IsNullOrWhiteSpace(output + error))
-        {
-            ErrorLog.Write("StartupCleanup.Task", "Delete failed for '" + taskName + "'. StdOut: " + output + " StdErr: " + error);
-        }
-
-        return success;
-    }
-
-    private static bool LooksLikeQuickZoomStartupFile(string path)
-    {
-        string name = Path.GetFileNameWithoutExtension(path);
-        if (!name.Equals("QuickZoom", StringComparison.OrdinalIgnoreCase) &&
-            !name.Equals("QuickZoom2", StringComparison.OrdinalIgnoreCase) &&
-            !name.Equals("QuickZoom 2", StringComparison.OrdinalIgnoreCase) &&
-            !LegacyStartupTaskNames.Contains(name, StringComparer.OrdinalIgnoreCase))
-            return false;
-
-        return Path.GetExtension(path).ToLowerInvariant() is ".lnk" or ".url" or ".bat" or ".cmd" or ".ps1" or ".exe";
-    }
-
-    private static bool LooksLikeQuickZoomStartupReference(string name, string? value)
-    {
-        if (IsQuickZoomExecutableReference(value))
-        {
-            return true;
-        }
-
-        return string.Equals(name, "QuickZoom", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(name, "QuickZoom2", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(name, "QuickZoom Startup", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsQuickZoomExecutableReference(string? reference)
-    {
-        string? executablePath = TryExtractExecutablePath(reference);
-        if (!string.IsNullOrWhiteSpace(executablePath))
-        {
-            return LooksLikeQuickZoomExecutable(executablePath);
-        }
-
-        return !string.IsNullOrWhiteSpace(reference) &&
-               reference.IndexOf("QuickZoom.exe", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    private static string? TryExtractExecutablePath(string? reference)
-    {
-        if (string.IsNullOrWhiteSpace(reference))
-        {
-            return null;
-        }
-
-        string text = Environment.ExpandEnvironmentVariables(reference.Trim());
-        if (text.Length == 0)
-        {
-            return null;
-        }
-
-        if (text[0] == '"')
-        {
-            int closingQuote = text.IndexOf('"', 1);
-            return closingQuote > 1 ? text[1..closingQuote] : null;
-        }
-
-        int exeIndex = text.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
-        if (exeIndex < 0)
-        {
-            return null;
-        }
-
-        return text[..(exeIndex + 4)].Trim();
-    }
-
-    private static bool ReferencePointsToCurrentExecutable(string? reference, string? currentExePath)
-    {
-        if (string.IsNullOrWhiteSpace(reference) || string.IsNullOrWhiteSpace(currentExePath))
-        {
-            return false;
-        }
-
-        string currentFullPath = Path.GetFullPath(currentExePath);
-        string? executablePath = TryExtractExecutablePath(reference);
-        if (!string.IsNullOrWhiteSpace(executablePath))
-        {
-            return PathsEqual(executablePath, currentFullPath);
-        }
-
-        return reference.IndexOf(currentFullPath, StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    private static bool LooksLikeMissingScheduledTask(string text)
-    {
-        return text.IndexOf("cannot find", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf("the system cannot find", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf("specified file", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf("angivne fil", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf("blev ikke fundet", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf("kan ikke finde", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 }

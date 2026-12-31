@@ -260,8 +260,6 @@ internal sealed partial class TrayContext : ApplicationContext
     private long _lastCursorSampleTick;
     private long _lastCursorSpotlightTriggerTick;
     private long _cursorSpotlightVisibleUntilTick;
-    private bool _cursorSpotlightHidesSystemCursor;
-    private bool _cursorSpotlightOverridesSystemCursors;
     private long _lastSlowPerMonitorFrameLogTick;
     private float _lastFullscreenMagnification = float.NaN;
     private int _lastFullscreenXOffset = int.MinValue;
@@ -311,7 +309,6 @@ internal sealed partial class TrayContext : ApplicationContext
                 return;
             }
 
-            RestoreSystemCursorScheme(reapplyCursorEnhancement: false);
             ApplyCursorEnhancementIfNeeded();
             _uiInvoker = new Control();
             _uiInvoker.CreateControl();
@@ -411,15 +408,15 @@ internal sealed partial class TrayContext : ApplicationContext
             }
         });
 
+        RunGuarded("Shutdown.Spotlight", () => _cursorSpotlightOverlay?.Dispose());
+        if (!_screenshotMode && _cursorEnhancementApplied)
+            RunGuarded("Shutdown.Cursor", RestoreSystemCursorAtShutdown);
         RunGuarded("Shutdown.SettingsSave", FlushSettingsSave);
-        foreach (var timer in new[] { _followTimer, _animTimer, _cursorSpotlightTimer, _startupTimer,
+        foreach (var timer in new[] { _followTimer, _animTimer, _cursorSpotlightTimer, _activationTimer, _startupTimer,
             _trayRecoveryTimer, _trayOverlayActivationGuardTimer, _settingsSaveTimer, _cursorScaleApplyTimer,
             _resetDefaultsConfirmTimer, _settingsZoomModeApplyTimer })
             RunGuarded("Shutdown.Timer", () => timer?.Dispose());
         RunGuarded("Shutdown.Shell", () => _shellMessageWindow?.Dispose());
-        if (!_screenshotMode && (_coreRuntimeInitialized || _cursorEnhancementApplied || _cursorSpotlightOverridesSystemCursors))
-            RunGuarded("Shutdown.Cursor", RestoreSystemCursorAtShutdown);
-        RunGuarded("Shutdown.Spotlight", () => _cursorSpotlightOverlay?.Dispose());
         RunGuarded("Shutdown.TrayPopup", CloseTrayPopup);
         RunGuarded("Shutdown.SettingsWindow", () =>
         {
@@ -451,6 +448,7 @@ internal sealed partial class TrayContext : ApplicationContext
         RunGuarded("Shutdown.Theme", UnsubscribeThemeChanges);
         RunGuarded("Shutdown.Displays", UnsubscribeDisplayChanges);
         RunGuarded("Shutdown.Icon", () => _iconRef?.Dispose());
+        RunGuarded("Shutdown.EmergencyExit", () => _emergencyExit?.Dispose());
         RunGuarded("Shutdown.Dispatcher", () => _uiInvoker?.Dispose());
     }
 

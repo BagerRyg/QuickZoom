@@ -60,6 +60,15 @@ internal static class RuntimeChecks
         }
         string root = Path.GetFullPath(args[0]);
         Directory.CreateDirectory(root);
+        if (args.Contains("--critical-only"))
+        {
+            Assembly app = Assembly.Load("QuickZoom");
+            UiReleaseChecks.RunConfirmationChecks(app, root);
+            StartupReleaseChecks.Run(app, root);
+            InputReleaseChecks.Run(app, root);
+            NativeRecoveryChecks.Run(app, root);
+            return;
+        }
         if (args.Contains("--input-only"))
         {
             InputReleaseChecks.Run(Assembly.Load("QuickZoom"), root);

@@ -1,4 +1,9 @@
 {
+  "Error.EmergencyStalled": "QuickZoom ei vastaa. Pakotetaanko sulkeminen? Tallentamattomat asetukset voivat kadota.",
+  "Error.EmergencyUnavailable": "Windows ei voinut rekisteröidä hätäsulkemisen pikanäppäintä. Käytä ilmaisinalueen Lopeta-toimintoa.",
+  "Settings.EmergencyExit": "Hätäsulkeminen",
+  "Settings.EmergencyExitHelp": "Ctrl+Shift+F11 sulkee QuickZoomin ja poistaa tehosteet, vaikka ilmaisinalue ei olisi käytettävissä.",
+  "Settings.SearchAliases.EmergencyExit": "hätäsulkeminen lopeta Ctrl Shift F11",
   "Tray.FollowHelp.Automatic": "Vaihtaa hiiren ja kirjoittamisen välillä",
   "Tray.FollowHelp.MouseOnly": "Seuraa hiiren osoitinta",
   "Tray.FollowHelp.KeyboardAndTyping": "Seuraa kirjoittamista ja näppäimistökohdistusta",

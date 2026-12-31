@@ -1,4 +1,9 @@
 {
+  "Error.EmergencyStalled": "QuickZoom svarer ikke. Vil du gennemtvinge lukning? Ikke-gemte indstillinger kan gå tabt.",
+  "Error.EmergencyUnavailable": "Windows kunne ikke registrere genvejen til nødstop. Brug Afslut i menuen i meddelelsesområdet.",
+  "Settings.EmergencyExit": "Nødstop",
+  "Settings.EmergencyExitHelp": "Ctrl+Shift+F11 lukker QuickZoom og fjerner effekterne, selvom ikonet i meddelelsesområdet mangler.",
+  "Settings.SearchAliases.EmergencyExit": "nødstop afslut luk Ctrl Shift F11",
   "Tray.FollowHelp.Automatic": "Skifter mellem mus og indtastning",
   "Tray.FollowHelp.MouseOnly": "Følger musemarkøren",
   "Tray.FollowHelp.KeyboardAndTyping": "Følger indtastning og tastaturfokus",

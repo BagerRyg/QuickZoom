@@ -183,7 +183,7 @@ internal static class InputReleaseChecks
                 return (uint)inputs.Length;
             }));
             Type mouseType = type.GetNestedType("MSLLHOOKSTRUCT", BindingFlags.NonPublic)!;
-            bool Mouse(int message, int value, bool replay = false)
+            bool Mouse(int message, int value = 0, bool replay = false)
             {
                 object data = Activator.CreateInstance(mouseType)!;
                 mouseType.GetField("mouseData")!.SetValue(data, value << 16);
@@ -196,6 +196,35 @@ internal static class InputReleaseChecks
                 }
                 finally { Marshal.FreeHGlobal(pointer); }
             }
+
+            void Reconcile(long elapsed, Func<int, bool> isDown) =>
+                Call("ReconcileActivation", Get<long>("_lastActivationUse") + elapsed, isDown);
+            bool OrdinaryClicksPass() => !Mouse(0x201) && !Mouse(0x202) && !Mouse(0x204) && !Mouse(0x205);
+
+            Set("_enableKey", Keys.Menu);
+            Set("_suppressShortcutKeystrokes", false);
+            Send(Keys.LMenu, keyUp: false);
+            Reconcile(125, vk => vk == (int)Keys.LMenu);
+            Check(Get<bool>("_enableKeyPressed"), "a physically held activation remains available");
+            Check(Mouse(0x201), "activation consumes the initial gesture press");
+            Reconcile(250, _ => false);
+            Check(!Get<bool>("_enableKeyPressed") && OrdinaryClicksPass(),
+                "a missed activation release cannot keep swallowing clicks");
+            Set("_suppressShortcutKeystrokes", true);
+            Send(Keys.LMenu, keyUp: false);
+            Reconcile(250, _ => false);
+            Check(Get<bool>("_enableKeyPressed"), "a withheld modifier has time to complete a gesture");
+            Reconcile(5000, _ => false);
+            Check(!Get<bool>("_enableKeyPressed") && OrdinaryClicksPass() && Send(Keys.LMenu, keyUp: true) == (IntPtr)1,
+                "a lost priority release expires safely, including a late release");
+            Set("_enableKey", Keys.XButton1);
+            Mouse(0x20B, 1);
+            Reconcile(5001, _ => false);
+            Check(OrdinaryClicksPass() && Mouse(0x20C, 1) && clicks.Count == 0,
+                "stale side button releases without navigation or trapped clicks");
+            Mouse(0x20B, 1);
+            Call("ClearHeldInput");
+            Check(!Get<bool>("_enableKeyPressed") && OrdinaryClicksPass(), "session changes release held activation");
 
             foreach (int id in new[] { 1, 2 })
             {

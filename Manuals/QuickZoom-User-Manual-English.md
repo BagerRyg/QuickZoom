@@ -1,12 +1,12 @@
 # QuickZoom user manual
 
-**For QuickZoom 3.3.54, build 355 · Windows 10/11, 64-bit**
+**For QuickZoom 3.5.0, build 361 · Windows 10/11, 64-bit**
 
 [Læs manualen på dansk](QuickZoom-Brugervejledning-Dansk.md)
 
 We built QuickZoom to make small text, buttons, and other screen details easier to see. It enlarges what is on your screen without changing the font size or layout saved in your documents. You can enlarge the whole screen, use a moving lens, or keep an enlarged view along a screen edge.
 
-This manual describes the controls in build 355. An older download may look different. You can find your version under **Open Settings → About**.
+This manual describes the controls in build 361. An older download may look different. You can find your version under **Open Settings → About**.
 
 ## Contents
 
@@ -51,7 +51,9 @@ If nothing changes, open QuickZoom's tray menu and check that **Magnification** 
 - If colours still look reversed, turn **Invert colours** **Off** in the tray menu too.
 - To stop QuickZoom completely, choose **Quit**, then select **Are you sure?** in the same menu.
 
-There is no dedicated global “reset zoom” or emergency-exit shortcut in this build. **Escape** normally closes QuickZoom menus or Settings; it does not cancel screen magnification. Closing Settings also leaves QuickZoom running.
+Press **Ctrl+Shift+F11** to quit QuickZoom if you cannot reach the tray. If QuickZoom stops responding, you can confirm a forced exit. Unsaved preferences may be lost. **Escape** normally closes menus or Settings and leaves magnification active.
+
+If Windows cannot detect that you are holding an activation key or side button, QuickZoom may release the shortcut after five idle seconds. Release the key or button and press it again to continue.
 
 ## 2. Get QuickZoom ready
 
@@ -461,6 +463,8 @@ Use this when you want to start over with QuickZoom's preferences, rather than m
 1. Open Settings and click **Reset all settings** in the footer.
 2. The button changes to **Reset all settings?**.
 3. Click it again within ten seconds to confirm. Otherwise, the confirmation expires without resetting anything.
+
+If QuickZoom could not read your settings, saving the reset keeps the original file as `settings.json.<id>.bak` in the same folder.
 
 Reset returns zoom to 100%, removes active inversion, turns cursor enhancement off, and restores default settings, including shortcuts and language selection. Strict Data mode returns to off. It does not remove the installed app, erase existing log files, or disable automatic startup. The first-run wizard is not replayed by this button.
 

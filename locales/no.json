@@ -1,4 +1,9 @@
 {
+  "Error.EmergencyStalled": "QuickZoom svarer ikke. Vil du tvinge programmet til å avslutte? Ulagrede innstillinger kan gå tapt.",
+  "Error.EmergencyUnavailable": "Windows kunne ikke registrere hurtigtasten for nødavslutning. Bruk Avslutt i systemstatusfeltet.",
+  "Settings.EmergencyExit": "Nødavslutning",
+  "Settings.EmergencyExitHelp": "Ctrl+Shift+F11 avslutter QuickZoom og fjerner effektene selv om systemstatusfeltet er utilgjengelig.",
+  "Settings.SearchAliases.EmergencyExit": "nødstopp avslutt Ctrl Shift F11",
   "Tray.FollowHelp.Automatic": "Bytter mellom mus og skriving",
   "Tray.FollowHelp.MouseOnly": "Følger musepekeren",
   "Tray.FollowHelp.KeyboardAndTyping": "Følger skriving og tastaturfokus",

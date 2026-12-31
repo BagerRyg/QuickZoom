@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BagerRyg/QuickZoom/releases/latest"><img src="https://img.shields.io/badge/version-3.4.1-6ee08f?style=for-the-badge" alt="Version 3.4.1"></a>
+  <a href="https://github.com/BagerRyg/QuickZoom/releases/latest"><img src="https://img.shields.io/badge/version-3.5.0-6ee08f?style=for-the-badge" alt="Version 3.5.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-64748b?style=for-the-badge" alt="Windows 10 and Windows 11 x64">
   <img src="https://img.shields.io/badge/runtime-.NET%2010-512bd4?style=for-the-badge" alt=".NET 10">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=for-the-badge" alt="GPLv3 license"></a>
@@ -26,7 +26,7 @@
   <a href="https://dev.ryg.dk/quickzoom/">Website</a>
 </p>
 
-QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.4.1 uses internal build 360.**
+QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.5.0 uses internal build 361.**
 
 ## Get started
 
@@ -115,6 +115,8 @@ Turn **Invert colours** On in the tray before using its shortcuts. The switch en
 Mode switching cycles **Fullscreen → Docked → Lens**. Z is fixed; the activation, inversion, and pause/resume keys can be changed under **Shortcuts**. **Shortcut mode** selects Both, Keyboard only, or Mouse only; Mouse only still needs an activation key or side button. Release the activation key before normal clicking to avoid the two-button gesture.
 
 If shortcuts also trigger another app's menus, try **Give QuickZoom shortcuts priority** or choose different keys. This setting applies generally, including Office; it preserves bare Windows-key actions, AltGr, and unrelated Windows shortcuts. Escape closes menus or Settings; it is not a global zoom-reset shortcut.
+
+**Emergency quit** — Press **Ctrl+Shift+F11** to quit QuickZoom if you cannot reach the tray. If QuickZoom stops responding, you can confirm a forced exit. Unsaved preferences may be lost.
 
 To zoom with a side button, open **Shortcuts → Activation key**, press **Mouse 4** (Back) or **Mouse 5** (Forward), then hold it while scrolling. A click without a QuickZoom action still performs normal navigation on release. The mouse must send standard Windows side-button events. Use **Both** or **Mouse only** for wheel zoom and side-button actions.
 

@@ -10,10 +10,15 @@ internal static class FilePersistence
 
     internal static void WriteAllTextAtomic(string path, string content)
     {
-        LocalStorage.RunAsUser(() => WriteCore(path, content));
+        LocalStorage.RunAsUser(() => WriteCore(path, content, preserveOriginal: false));
     }
 
-    private static void WriteCore(string path, string content)
+    internal static void ReplaceUnreadableSettings(string path, string content)
+    {
+        LocalStorage.RunAsUser(() => WriteCore(path, content, preserveOriginal: true));
+    }
+
+    private static void WriteCore(string path, string content, bool preserveOriginal)
     {
         LocalStorage.RequireLocalPath(path);
         string? directory = Path.GetDirectoryName(path);
@@ -22,7 +27,9 @@ internal static class FilePersistence
             Directory.CreateDirectory(directory);
         }
 
-        string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        string uniquePath = path + "." + Guid.NewGuid().ToString("N");
+        string tempPath = uniquePath + ".tmp";
+        string? backupPath = preserveOriginal ? uniquePath + ".bak" : null;
         try
         {
             using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -38,7 +45,7 @@ internal static class FilePersistence
                 try
                 {
                     if (File.Exists(path))
-                        File.Replace(tempPath, path, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                        File.Replace(tempPath, path, backupPath, ignoreMetadataErrors: true);
                     else
                         File.Move(tempPath, path);
                     break;

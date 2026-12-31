@@ -1460,6 +1460,7 @@ internal sealed class TrayMenuRow : Control, ISurfaceBackgroundProvider, IChildS
     private bool _active;
     private bool _isDestructive;
     private bool _isSuccess;
+    private Keys _activationKey;
 
     public TrayMenuRow(ThemePalette palette, string title, string? rightText = null, ToggleSwitchControl? toggle = null,
         TrayFluentIcon? icon = null, bool isExpandable = false, bool isRadioChoice = false, bool inlineValue = false)
@@ -1796,8 +1797,16 @@ internal sealed class TrayMenuRow : Control, ISurfaceBackgroundProvider, IChildS
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        if (e.KeyCode is Keys.Enter or Keys.Space ||
-            _isExpandable && ((e.KeyCode == Keys.Right && !Active) || (e.KeyCode == Keys.Left && Active)))
+        if (e.KeyCode is Keys.Enter or Keys.Space)
+        {
+            if (_activationKey == Keys.None)
+            {
+                _activationKey = e.KeyCode;
+                OnClick(EventArgs.Empty);
+            }
+            e.Handled = e.SuppressKeyPress = true;
+        }
+        else if (_isExpandable && ((e.KeyCode == Keys.Right && !Active) || (e.KeyCode == Keys.Left && Active)))
         {
             OnClick(EventArgs.Empty);
             e.Handled = true;
@@ -1805,6 +1814,12 @@ internal sealed class TrayMenuRow : Control, ISurfaceBackgroundProvider, IChildS
         }
 
         base.OnKeyDown(e);
+    }
+
+    protected override void OnKeyUp(KeyEventArgs e)
+    {
+        if (e.KeyCode == _activationKey) _activationKey = Keys.None;
+        base.OnKeyUp(e);
     }
 
     protected override void OnPaintBackground(PaintEventArgs pevent)
@@ -1942,6 +1957,7 @@ internal sealed class TrayMenuRow : Control, ISurfaceBackgroundProvider, IChildS
 
     protected override void OnLostFocus(EventArgs e)
     {
+        _activationKey = Keys.None;
         base.OnLostFocus(e);
         if (AccessibilityPreferences.HighContrast)
         {
@@ -2258,6 +2274,7 @@ internal sealed class ModernButton : Control, IButtonControl
     private bool _hovered;
     private bool _pressed;
     private bool _isDefaultButton;
+    private bool _enterHeld;
     private DialogResult _dialogResult;
 
     public ModernButton()
@@ -2417,7 +2434,11 @@ internal sealed class ModernButton : Control, IButtonControl
     {
         if (e.KeyCode == Keys.Enter)
         {
-            PerformClick();
+            if (!_enterHeld)
+            {
+                _enterHeld = true;
+                PerformClick();
+            }
             e.Handled = true;
             e.SuppressKeyPress = true;
         }
@@ -2434,6 +2455,7 @@ internal sealed class ModernButton : Control, IButtonControl
 
     protected override void OnKeyUp(KeyEventArgs e)
     {
+        if (e.KeyCode == Keys.Enter) _enterHeld = false;
         if (e.KeyCode == Keys.Space)
         {
             bool performClick = _pressed;
@@ -2453,6 +2475,7 @@ internal sealed class ModernButton : Control, IButtonControl
 
     protected override void OnLostFocus(EventArgs e)
     {
+        _enterHeld = false;
         _pressed = false;
         base.OnLostFocus(e);
         Invalidate();

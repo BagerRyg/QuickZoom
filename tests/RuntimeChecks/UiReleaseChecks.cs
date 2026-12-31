@@ -6,8 +6,49 @@ internal static class UiReleaseChecks
 {
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
 
+    internal static void RunConfirmationChecks(Assembly assembly, string root)
+    {
+        Type ControlType(string name) => assembly.GetType("QuickZoom." + name, true)!;
+        object palette = ControlType("ThemePalettes").GetProperty("Light")!.GetValue(null)!;
+        static object? Invoke(Control control, string name, params object?[] args) =>
+            control.GetType().GetMethod(name, Instance)!.Invoke(control, args);
+        static void Press(Control control, Keys key) => Invoke(control, "OnKeyDown", new KeyEventArgs(key));
+
+        using var button = (Control)Activator.CreateInstance(ControlType("ModernButton"))!;
+        using var row = (Control)Activator.CreateInstance(ControlType("TrayMenuRow"),
+            [palette, "Exit", null, null, null, false, false, false])!;
+        foreach (Control control in new[] { button, row })
+        {
+            int clicks = 0;
+            control.Click += (_, _) => clicks++;
+            foreach (Keys key in new[] { Keys.Enter, Keys.Space })
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    int previous = clicks;
+                    for (int repeat = 0; repeat < 10; repeat++) Press(control, key);
+                    Invoke(control, "OnKeyUp", new KeyEventArgs(key));
+                    if (clicks != previous + 1)
+                        throw new Exception($"Held {key} triggered {clicks - previous} actions on {control.GetType().Name}.");
+                }
+            }
+        }
+        Console.WriteLine("PASS: held Enter and Space require a release before a second confirmation.");
+
+        string path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".json");
+        const string unreadable = "{corrupt";
+        File.WriteAllText(path, unreadable);
+        ControlType("FilePersistence").GetMethod("ReplaceUnreadableSettings",
+            BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [path, "{}"]);
+        if (File.ReadAllText(path) != "{}" ||
+            File.ReadAllText(Directory.GetFiles(root, Path.GetFileName(path) + ".*.bak").Single()) != unreadable)
+            throw new Exception("Reset did not preserve the damaged settings file.");
+        Console.WriteLine("PASS: resetting damaged preferences retains the original bytes.");
+    }
+
     internal static void Run(Assembly assembly, string root)
     {
+        RunConfirmationChecks(assembly, root);
         Type slider = assembly.GetType("QuickZoom.ModernSlider", true)!;
         MethodInfo calculateBounds = slider.GetMethod("CalculateKnobBounds", BindingFlags.Static | BindingFlags.NonPublic)!;
         int cases = 0;

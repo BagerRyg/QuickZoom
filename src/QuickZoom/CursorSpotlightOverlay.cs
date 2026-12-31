@@ -221,8 +221,9 @@ internal sealed class CursorSpotlightOverlay : Form
 
             int drawWidth = _spotlightBitmap.Width;
             int drawHeight = _spotlightBitmap.Height;
-            int drawX = (int)Math.Round((_hotspotX * _scale * -1) + ((Width - drawWidth) / 2.0) + _hotspotX);
-            int drawY = (int)Math.Round((_hotspotY * _scale * -1) + ((Height - drawHeight) / 2.0) + _hotspotY);
+            // The window bounds already account for the scaled hotspot.
+            int drawX = (Width - drawWidth) / 2;
+            int drawY = (Height - drawHeight) / 2;
 
             e.Graphics.DrawImageUnscaled(_spotlightBitmap, drawX, drawY);
         }
@@ -258,7 +259,7 @@ internal sealed class CursorSpotlightOverlay : Form
             _cursorHandle = cursorInfo.hCursor;
             _hotspotX = iconInfo.xHotspot;
             _hotspotY = iconInfo.yHotspot;
-            _scale = 2f;
+            _scale = 2f - (float)Math.Clamp(progress, 0d, 1d);
             RefreshCursorBitmapIfNeeded(baseWidth, baseHeight);
 
             int drawWidth = (int)Math.Round(baseWidth * _scale);

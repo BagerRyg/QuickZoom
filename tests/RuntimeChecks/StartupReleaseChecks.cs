@@ -25,11 +25,9 @@ internal static class StartupReleaseChecks
             Check(Marked("IsReady"), "initialization readiness can be observed with synchronization-only access");
         Check(!Marked("IsReady"), "shutdown removes readiness");
         Type program = assembly.GetType("QuickZoom.Program", true)!;
-        MethodInfo startupFile = program.GetMethod("LooksLikeQuickZoomStartupFile", Static)!;
-        bool Matches(string name) => (bool)startupFile.Invoke(null, [Path.Combine(root, name)])!;
-        Check(Matches("QuickZoom Startup.lnk") && Matches("quickzoom2.CMD") &&
-            !Matches("QuickZoom Preview.exe") && !Matches("QuickZoomBackup.lnk") && !Matches("QuickZoom.txt"),
-            "legacy startup cleanup only matches recognized QuickZoom entries");
+        foreach (string method in new[] { "RemoveLegacyRunEntries", "RemoveLegacyStartupFolderEntries",
+                     "TryCleanupLegacyScheduledTasks", "DeleteScheduledTask" })
+            Check(program.GetMethod(method, Static) == null, "startup does not remove user entries via " + method);
 
         MethodInfo completeYielding = program.GetMethod("CompleteStartupYielding", Static)!;
         FieldInfo retainedYielding = program.GetField("_startupYieldingMarker", Static)!;

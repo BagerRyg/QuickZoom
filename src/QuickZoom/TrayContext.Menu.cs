@@ -45,6 +45,7 @@ internal sealed partial class TrayContext
         InstallHook();
         InstallKeyboardHook();
         InitTimers();
+        _emergencyExit = new EmergencyExit(this);
         _coreRuntimeInitialized = true;
     }
 
@@ -402,6 +403,8 @@ internal sealed partial class TrayContext
         _exitRow.Width = trayContentWidth;
         _exitRow.IsDestructive = true;
         _exitRow.ActionRequested += (_, _) => ExecuteTrayAction(HandleExitRequested);
+        _exitRow.LostFocus += (_, _) => ResetExitConfirmation();
+        popup.Deactivate += (_, _) => ResetExitConfirmation();
         actions.Controls.Add(_exitRow);
 
         root.Controls.Add(actions);
@@ -978,12 +981,16 @@ internal sealed partial class TrayContext
         }
     }
 
+    private bool _cursorSpotlightPosted;
+    private bool _animateCursorSpotlight;
+
     private void RecordCursorMovementForSpotlight(Point point)
     {
         const int sampleIntervalMs = 20;
         const int spotlightDurationMs = 2220;
         long now = Environment.TickCount64;
-        if (now - _lastCursorSampleTick < sampleIntervalMs)
+        if (_runtimeStopped || _screenshotMode || _cursorSpotlightPosted ||
+            _cursorSpotlightVisibleUntilTick > now || now - _lastCursorSampleTick < sampleIntervalMs)
         {
             return;
         }
@@ -991,76 +998,72 @@ internal sealed partial class TrayContext
         _lastCursorSampleTick = now;
         PruneCursorSamples(now);
         AddCursorSample(now, point);
-        _cursorSpotlightTimer?.Start();
-        if (_cursorSpotlightVisibleUntilTick > now ||
-            now - _lastCursorSpotlightTriggerTick < 1500 ||
-            !ShouldTriggerCursorSpotlight())
+        if (now - _lastCursorSpotlightTriggerTick < 1500 || !ShouldTriggerCursorSpotlight())
         {
             return;
         }
 
         _lastCursorSpotlightTriggerTick = now;
         _cursorSpotlightVisibleUntilTick = now + spotlightDurationMs;
-        _cursorSpotlightTimer?.Start();
-        HandleCursorSpotlightTick();
+        _recentCursorSamples.Clear();
+        // Keep window creation, drawing and WinForms timers outside the input hook.
+        _cursorSpotlightPosted = true;
+        try
+        {
+            _uiInvoker.BeginInvoke((System.Windows.Forms.MethodInvoker)(() =>
+            {
+                _cursorSpotlightPosted = false;
+                if (_runtimeStopped || !_wiggleSpotlightEnabled || _cursorSpotlightVisibleUntilTick == 0) return;
+                _animateCursorSpotlight = AccessibilityPreferences.AnimationsEnabled;
+                _cursorSpotlightTimer?.Start();
+                RunGuarded("TrayContext.Spotlight", HandleCursorSpotlightTick);
+            }));
+        }
+        catch (InvalidOperationException)
+        {
+            _cursorSpotlightPosted = false;
+            _cursorSpotlightVisibleUntilTick = 0;
+        }
+    }
+
+    private void StopCursorSpotlight()
+    {
+        _cursorSpotlightTimer?.Stop();
+        _cursorSpotlightVisibleUntilTick = 0;
+        _recentCursorSamples.Clear();
+        _cursorSpotlightOverlay?.HideSpotlight();
     }
 
     private void HandleCursorSpotlightTick()
     {
-        const int spotlightShrinkDurationMs = 220;
-        long now = Environment.TickCount64;
-        bool isVisible = _cursorSpotlightVisibleUntilTick > now;
-        PruneCursorSamples(now);
-
-        if (!isVisible)
+        const int shrinkDurationMs = 220;
+        long remainingMs = _cursorSpotlightVisibleUntilTick - Environment.TickCount64;
+        if (_runtimeStopped || !_wiggleSpotlightEnabled || remainingMs <= 0)
         {
-            RestoreSystemCursorVisibility();
-            if (_recentCursorSamples.Count == 0 && !_cursorSpotlightHidesSystemCursor && !_cursorSpotlightOverridesSystemCursors)
-                _cursorSpotlightTimer?.Stop();
-            if (_trayPopup != null && !_trayPopup.IsDisposed)
-            {
-                _trayPopup.IgnoreDeactivateClose = false;
-            }
-
-            _cursorSpotlightOverlay?.HideSpotlight();
+            StopCursorSpotlight();
             return;
         }
 
-        if (!GetCursorPos(out var pt))
+        try
         {
-            RestoreSystemCursorVisibility();
-            if (_trayPopup != null && !_trayPopup.IsDisposed)
+            double progress = _animateCursorSpotlight && remainingMs < shrinkDurationMs
+                ? 1d - (remainingMs / (double)shrinkDurationMs)
+                : 0d;
+            if (!GetCursorPos(out var cursor))
             {
-                _trayPopup.IgnoreDeactivateClose = false;
-            }
-            if (!isVisible)
-            {
-                _cursorSpotlightOverlay?.HideSpotlight();
+                StopCursorSpotlight();
+                return;
             }
 
-            return;
+            // Enlarge a copy on the click-through overlay. Never replace the
+            // real pointer, even for one frame or while the overlay is hidden.
+            _cursorSpotlightOverlay ??= new CursorSpotlightOverlay();
+            if (!_cursorSpotlightOverlay.UpdateSpotlight(new Point(cursor.X, cursor.Y), progress)) StopCursorSpotlight();
         }
-
-        Point currentPoint = new(pt.X, pt.Y);
-
-        if (_trayPopup != null && !_trayPopup.IsDisposed)
+        catch (Exception ex) when (ex is ExternalException or InvalidOperationException or ArgumentException)
         {
-            _trayPopup.IgnoreDeactivateClose = true;
-        }
-
-        long remainingMs = _cursorSpotlightVisibleUntilTick - now;
-        double progress = remainingMs > spotlightShrinkDurationMs
-            ? 0d
-            : 1d - (remainingMs / (double)spotlightShrinkDurationMs);
-        _cursorSpotlightOverlay ??= new CursorSpotlightOverlay();
-        bool overlayVisible = _cursorSpotlightOverlay.UpdateSpotlight(currentPoint, progress);
-        if (overlayVisible)
-        {
-            EnsureSystemCursorHidden();
-        }
-        else
-        {
-            RestoreSystemCursorVisibility();
+            ErrorLog.WriteThrottled("CursorSpotlight.Update", ex);
+            StopCursorSpotlight();
         }
     }
 
@@ -1158,69 +1161,6 @@ internal sealed partial class TrayContext
             directionChanges >= 6;
     }
 
-    private void EnsureSystemCursorHidden()
-    {
-        if (_cursorSpotlightHidesSystemCursor)
-        {
-            return;
-        }
-
-        TryApplyTransparentSystemCursors();
-        _cursorSpotlightHidesSystemCursor = _cursorSpotlightOverridesSystemCursors;
-    }
-
-    private void RestoreSystemCursorVisibility()
-    {
-        if (!_cursorSpotlightHidesSystemCursor && !_cursorSpotlightOverridesSystemCursors)
-        {
-            return;
-        }
-
-        if (RestoreSystemCursorScheme())
-        {
-            _cursorSpotlightHidesSystemCursor = false;
-        }
-        else
-        {
-            // A failed native restore must remain pending even after spotlight expires.
-            _cursorSpotlightTimer?.Start();
-        }
-    }
-
-    private void TryApplyTransparentSystemCursors()
-    {
-        if (_cursorSpotlightOverridesSystemCursors)
-        {
-            return;
-        }
-
-        try
-        {
-            foreach (uint cursorId in CursorSystemIds)
-            {
-                IntPtr blankCursor = CreateTransparentCursor(32, 32);
-                if (blankCursor == IntPtr.Zero)
-                {
-                    throw new InvalidOperationException("Could not create a transparent cursor for system override.");
-                }
-
-                if (!SetSystemCursor(blankCursor, cursorId))
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    _ = DestroyIcon(blankCursor);
-                    throw new InvalidOperationException($"SetSystemCursor failed for OCR value {cursorId} with Win32 error {error}.");
-                }
-
-                _cursorSpotlightOverridesSystemCursors = true;
-            }
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.Write("CursorSpotlightOverride", ex);
-            RestoreSystemCursorScheme();
-        }
-    }
-
     private bool RestoreSystemCursorScheme(bool reapplyCursorEnhancement = true)
     {
         if (!_restoreSystemCursors())
@@ -1229,8 +1169,6 @@ internal sealed partial class TrayContext
             return false;
         }
 
-        _cursorSpotlightOverridesSystemCursors = false;
-        _cursorSpotlightHidesSystemCursor = false;
         _cursorEnhancementApplied = false;
 
         if (reapplyCursorEnhancement && _cursorEnhancementEnabled && !_applyingCursorEnhancement)
@@ -1239,50 +1177,6 @@ internal sealed partial class TrayContext
         }
 
         return true;
-    }
-
-    private static IntPtr CreateTransparentCursor(int width, int height)
-    {
-        using var colorBitmap = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using Graphics graphics = Graphics.FromImage(colorBitmap);
-        graphics.Clear(Color.Transparent);
-
-        IntPtr hbmColor = colorBitmap.GetHbitmap(Color.FromArgb(0));
-        IntPtr hbmMask = CreateBitmap(width, height, 1, 1, IntPtr.Zero);
-
-        if (hbmColor == IntPtr.Zero || hbmMask == IntPtr.Zero)
-        {
-            if (hbmColor != IntPtr.Zero)
-            {
-                _ = DeleteObject(hbmColor);
-            }
-
-            if (hbmMask != IntPtr.Zero)
-            {
-                _ = DeleteObject(hbmMask);
-            }
-
-            return IntPtr.Zero;
-        }
-
-        try
-        {
-            var iconInfo = new ICONINFO
-            {
-                fIcon = false,
-                xHotspot = 0,
-                yHotspot = 0,
-                hbmMask = hbmMask,
-                hbmColor = hbmColor
-            };
-
-            return CreateIconIndirect(ref iconInfo);
-        }
-        finally
-        {
-            _ = DeleteObject(hbmColor);
-            _ = DeleteObject(hbmMask);
-        }
     }
 
     private void SuspendPerMonitorTracking()

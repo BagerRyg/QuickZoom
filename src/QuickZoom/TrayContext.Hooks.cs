@@ -32,6 +32,10 @@ internal sealed partial class TrayContext
     private static readonly IntPtr ShortcutReplayExtraInfo = new(unchecked((long)0x515A535550505245UL));
     private readonly HashSet<int> _pressedEnableKeys = new();
     private readonly HashSet<int> _pressedControlKeys = new();
+    private readonly HashSet<int> _expiredActivationUps = new();
+    private System.Windows.Forms.Timer? _activationTimer;
+    private bool _activationCheckPosted;
+    private long _lastActivationUse;
     private Func<Array, uint>? _shortcutInputSender = null;
     private Func<Keys, bool>? _captureSideButton;
     private Keys _heldActivationButton;
@@ -139,8 +143,14 @@ internal sealed partial class TrayContext
         }
     }
 
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
     private void InstallKeyboardHook()
     {
+        _activationTimer = new System.Windows.Forms.Timer { Interval = 125 };
+        _activationTimer.Tick += (_, _) => ReconcileActivation(Environment.TickCount64,
+            static key => GetAsyncKeyState(key) < 0);
         _kbdProc = KeyboardHookCallback;
         _kbdHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbdProc, GetModuleHandle(null), 0);
         if (_kbdHook == IntPtr.Zero)
@@ -151,7 +161,7 @@ internal sealed partial class TrayContext
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (_runtimeStopped) return CallNextHookEx(_hook, nCode, wParam, lParam);
+        if (_runtimeStopped || _emergencyExit?.Requested == true) return CallNextHookEx(_hook, nCode, wParam, lParam);
         try
         {
             return HookCallbackCore(nCode, wParam, lParam);
@@ -234,7 +244,7 @@ internal sealed partial class TrayContext
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (_runtimeStopped) return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        if (_runtimeStopped || _emergencyExit?.Requested == true) return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
         try
         {
             IntPtr result = KeyboardHookCallbackCore(nCode, wParam, lParam);
@@ -272,15 +282,29 @@ internal sealed partial class TrayContext
             return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
         }
 
-        if (vk == (int)Keys.PrintScreen && IsQuickZoomForeground())
-        {
-            return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-        }
-
         if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
         {
-            if (_captureSideButton != null && IsQuickZoomForeground())
+            _expiredActivationUps.Remove(vk);
+            // Never bypass an activation release just because focus changed.
+            if ((_captureSideButton != null || vk == (int)Keys.PrintScreen) && IsQuickZoomForeground() &&
+                !_pressedEnableKeys.Contains(vk) && !_suppressedShortcutKeyUps.Contains(vk))
                 return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+
+            // Windows cannot see a withheld Ctrl or Shift. Deliver the emergency
+            // signal to the same independent listener in this one case.
+            if (vk == (int)Keys.F11 && _emergencyExit != null)
+            {
+                bool withheld = _enableKeyDownSuppressed && !_replayedEnableKeyDown;
+                bool ctrl = withheld && IsControlKey(_suppressedEnableVirtualKey);
+                bool shift = withheld && IsEnableKeyMatch(Keys.ShiftKey, _suppressedEnableVirtualKey);
+                if ((ctrl || GetAsyncKeyState((int)Keys.ControlKey) < 0) &&
+                    (shift || GetAsyncKeyState((int)Keys.ShiftKey) < 0))
+                {
+                    if (!ctrl && !shift) return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                    _emergencyExit.RequestFromHook();
+                    return (IntPtr)1;
+                }
+            }
 
             if (IsControlKey(vk))
             {
@@ -319,7 +343,7 @@ internal sealed partial class TrayContext
             if (IsEnableKeyMatch(_enableKey, vk))
             {
                 bool firstKeyDown = _pressedEnableKeys.Add(vk);
-                _enableKeyPressed = true;
+                BeginActivation();
 
                 if (_suppressShortcutKeystrokes)
                 {
@@ -460,6 +484,7 @@ internal sealed partial class TrayContext
         }
         else if (message == WM_KEYUP || message == WM_SYSKEYUP)
         {
+            if (_expiredActivationUps.Remove(vk)) return (IntPtr)1;
             if (vk == (int)Keys.RMenu && _altGrPressed)
             {
                 _altGrPressed = false;
@@ -561,8 +586,86 @@ internal sealed partial class TrayContext
         _suppressedEnableExtended = (data.flags & LLKHF_EXTENDED) != 0;
     }
 
+    private void BeginActivation()
+    {
+        _enableKeyPressed = true;
+        _lastActivationUse = Environment.TickCount64;
+        if (_activationTimer is not { Enabled: false } || _activationCheckPosted) return;
+        // Starting a WinForms timer can create a native window.
+        _uiInvoker.BeginInvoke((MethodInvoker)(() =>
+        {
+            _activationCheckPosted = false;
+            if (!_runtimeStopped && _enableKeyPressed) _activationTimer?.Start();
+        }));
+        _activationCheckPosted = true;
+    }
+
+    // Low-level hooks run before Windows updates asynchronous key state. Check
+    // on a later timer tick, and only while a shortcut activation is held.
+    private void ReconcileActivation(long now, Func<int, bool> isDown)
+    {
+        if (!_enableKeyPressed || _runtimeStopped)
+        {
+            _activationTimer?.Stop();
+            return;
+        }
+
+        // A withheld down may never be visible to GetAsyncKeyState. Give the
+        // user time to complete an action but never keep capturing clicks on
+        // the strength of an unobservable, idle press indefinitely.
+        bool expired = now - _lastActivationUse >= 5000;
+        if (_heldActivationButton != Keys.None)
+        {
+            if (expired && !isDown((int)_heldActivationButton))
+                EndActivation();
+            return;
+        }
+        if (_pressedEnableKeys.Count == 0)
+        {
+            EndActivation();
+            return;
+        }
+
+        int released = 0;
+        foreach (int key in _pressedEnableKeys)
+        {
+            bool withheld = _enableKeyDownSuppressed && !_replayedEnableKeyDown &&
+                            key == _suppressedEnableVirtualKey;
+            if ((!withheld || expired) && !isDown(key))
+            {
+                released = key;
+                break;
+            }
+        }
+        if (released == 0) return;
+        _pressedEnableKeys.Remove(released);
+        _pressedControlKeys.Remove(released);
+        _controlKeyPressed = _pressedControlKeys.Count > 0;
+        if (_enableKeyDownSuppressed && released == _suppressedEnableVirtualKey)
+        {
+            if (!_replayedEnableKeyDown) _expiredActivationUps.Add(released);
+            ResetEnableKeySuppressionState();
+        }
+        if (_pressedEnableKeys.Count == 0) EndActivation();
+    }
+
+    private void EndActivation()
+    {
+        if (_enableKeyDownSuppressed && !_replayedEnableKeyDown)
+            _expiredActivationUps.Add(_suppressedEnableVirtualKey);
+        if (_heldActivationButton != Keys.None)
+            _expiredActivationUps.Add((int)_heldActivationButton);
+        ResetEnableKeySuppressionState();
+        ResetMouseActivation();
+        _pressedEnableKeys.Clear();
+        _enableKeyPressed = false;
+        _wheelDeltaRemainder = 0;
+        _activationTimer?.Stop();
+    }
+
     private void MarkEnableKeyUsedByQuickZoom()
     {
+        _lastActivationUse = Environment.TickCount64;
         if (_heldActivationButton != Keys.None) _activationButtonUsed = true;
         if (_enableKeyDownSuppressed)
         {
@@ -731,8 +834,10 @@ internal sealed partial class TrayContext
     private bool HandleSideButton(Keys button, bool down)
     {
         if (button == Keys.None) return false;
+        if (down) _expiredActivationUps.Remove((int)button);
         if (!down)
         {
+            if (_expiredActivationUps.Remove((int)button)) return true;
             if (_heldActivationButton != button) return _suppressedShortcutKeyUps.Remove((int)button);
 
             // Delay Back/Forward until release so a zoom gesture never navigates.
@@ -755,7 +860,7 @@ internal sealed partial class TrayContext
         {
             _heldActivationButton = button;
             _activationButtonUsed = false;
-            _enableKeyPressed = true;
+            BeginActivation();
             return true;
         }
 
@@ -795,8 +900,10 @@ internal sealed partial class TrayContext
             return false;
         }
 
+        // A new press supersedes an orphaned release from a prior gesture.
         if (message == WM_LBUTTONDOWN)
         {
+            _suppressLeftMouseButtonUp = false;
             _leftMouseButtonPressed = true;
         }
         else if (message == WM_LBUTTONUP)
@@ -805,6 +912,7 @@ internal sealed partial class TrayContext
         }
         else if (message == WM_RBUTTONDOWN)
         {
+            _suppressRightMouseButtonUp = false;
             _rightMouseButtonPressed = true;
         }
         else
@@ -813,7 +921,8 @@ internal sealed partial class TrayContext
         }
 
         bool suppress = false;
-        if (_enableKeyPressed && MouseShortcutsAllowed())
+        if (_enableKeyPressed && (_heldActivationButton != Keys.None || _pressedEnableKeys.Count != 0) &&
+            MouseShortcutsAllowed())
         {
             if (message == WM_LBUTTONDOWN)
             {

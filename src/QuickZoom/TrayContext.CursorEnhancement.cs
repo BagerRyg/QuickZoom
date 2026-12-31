@@ -113,16 +113,18 @@ internal sealed partial class TrayContext
                     continue;
                 }
 
-                if (!SetSystemCursor(enhancedCursor, cursorId))
+                if (SetSystemCursor(enhancedCursor, cursorId))
                 {
-                    _ = DestroyIcon(enhancedCursor);
+                    // Even a partial update needs restoration if a later cursor fails.
+                    _cursorEnhancementApplied = true;
+                }
+                else
+                {
                     int error = Marshal.GetLastWin32Error();
+                    _ = DestroyIcon(enhancedCursor);
                     ErrorLog.Write("CursorEnhancement", $"SetSystemCursor failed for OCR value {cursorId} with Win32 error {error}.");
                 }
             }
-
-            _cursorEnhancementApplied = true;
-            _cursorSpotlightOverridesSystemCursors = false;
         }
         catch (Exception ex)
         {

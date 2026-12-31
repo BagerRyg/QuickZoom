@@ -65,6 +65,7 @@ internal sealed partial class TrayContext
 
     private static readonly JsonSerializerOptions SettingsJsonOptions = new() { WriteIndented = true };
     private sealed record SettingsWrite(Settings Value, long Revision);
+    private volatile bool _preserveUnreadableSettings;
 
     private void ApplySettingsModel(Settings s)
     {
@@ -381,9 +382,16 @@ internal sealed partial class TrayContext
             {
                 // A delayed worker must not overwrite a newer save or shutdown flush.
                 if (snapshot.Revision <= _settingsWrittenRevision) return;
-                FilePersistence.WriteAllTextAtomic(
-                    _settingsPath,
-                    JsonSerializer.Serialize(snapshot.Value, SettingsJsonOptions));
+                string json = JsonSerializer.Serialize(snapshot.Value, SettingsJsonOptions);
+                if (_preserveUnreadableSettings)
+                {
+                    FilePersistence.ReplaceUnreadableSettings(_settingsPath, json);
+                    _preserveUnreadableSettings = false;
+                }
+                else
+                {
+                    FilePersistence.WriteAllTextAtomic(_settingsPath, json);
+                }
                 _settingsWrittenRevision = snapshot.Revision;
                 lock (_settingsSaveSync)
                 {
@@ -418,6 +426,7 @@ internal sealed partial class TrayContext
     private void ResetSettingsToDefaults()
     {
         if (!_screenshotMode && !_setupPracticeMode) ErrorLog.Stop();
+        if (_settingsLoadFailed) _preserveUnreadableSettings = true;
         ApplySettingsModel(new Settings());
         _settingsLoadFailed = false;
         _animAnchorValid = false;

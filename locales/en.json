@@ -1,4 +1,9 @@
 {
+  "Error.EmergencyStalled": "QuickZoom is not responding. Force it to close? Unsaved preferences may be lost.",
+  "Error.EmergencyUnavailable": "Windows could not register the emergency exit shortcut. Use Quit in the tray menu.",
+  "Settings.EmergencyExit": "Emergency quit",
+  "Settings.EmergencyExitHelp": "Ctrl+Shift+F11 closes QuickZoom and releases its effects, even if the tray is unavailable.",
+  "Settings.SearchAliases.EmergencyExit": "emergency stop quit reset exit Ctrl Shift F11",
   "Tray.FollowHelp.Automatic": "Switches between mouse and typing",
   "Tray.FollowHelp.MouseOnly": "Follows the mouse pointer",
   "Tray.FollowHelp.KeyboardAndTyping": "Follows typing and keyboard focus",

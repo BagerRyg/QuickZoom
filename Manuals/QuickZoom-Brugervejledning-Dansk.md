@@ -1,12 +1,12 @@
 # QuickZoom – brugervejledning
 
-**Til QuickZoom 3.3.54, build 355 · Windows 10/11, 64-bit**
+**Til QuickZoom 3.5.0, build 361 · Windows 10/11, 64-bit**
 
 [Read the manual in English](QuickZoom-User-Manual-English.md)
 
 Vi har udviklet QuickZoom for at gøre lille tekst, knapper og andre detaljer på skærmen lettere at se. QuickZoom forstørrer det, du ser på skærmen, uden at ændre skriftstørrelsen eller layoutet i dine gemte dokumenter. Du kan forstørre hele skærmen, bruge en bevægelig linse eller vise et forstørret udsnit langs skærmens kant.
 
-Denne vejledning beskriver funktionerne i build 355. En ældre udgave kan se anderledes ud. Du finder din version under **Åbn indstillinger → Om**.
+Denne vejledning beskriver funktionerne i build 361. En ældre udgave kan se anderledes ud. Du finder din version under **Åbn indstillinger → Om**.
 
 ## Indhold
 
@@ -51,7 +51,9 @@ Sker der ikke noget, skal du åbne QuickZooms menu ved uret og kontrollere, at *
 - Ser farverne stadig omvendte ud, skal du også sætte **Inverterede farver** til **Fra** i menuen.
 - Vil du stoppe QuickZoom helt, skal du vælge **Afslut** og derefter **Er du sikker?** i samme menu.
 
-Denne version har ingen særskilt global genvej til at nulstille zoom eller afslutte i en nødsituation. **Escape** lukker normalt QuickZooms menuer eller indstillingsvindue; den ophæver ikke skærmforstørrelsen. QuickZoom bliver også ved med at køre, når du lukker indstillingerne.
+Tryk på **Ctrl+Shift+F11** for at afslutte QuickZoom, hvis du ikke kan nå menuen ved uret. Hvis QuickZoom ikke svarer, bliver du spurgt, om du vil gennemtvinge en afslutning. Du kan miste ændringer, der ikke er gemt. **Escape** lukker normalt menuer eller indstillinger og lader forstørrelsen være aktiv.
+
+Hvis Windows ikke kan se, at en aktiveringstast eller sideknap holdes nede, kan QuickZoom afbryde genvejen efter fem sekunders inaktivitet. Slip tasten eller knappen, og tryk igen.
 
 ## 2. Gør QuickZoom klar
 
@@ -461,6 +463,8 @@ Brug dette, når du vil begynde forfra med QuickZooms indstillinger og ikke blot
 1. Åbn indstillingerne, og klik på **Gendan standardindstillinger** nederst i vinduet.
 2. Knappen skifter til **Nulstil alt?**.
 3. Klik igen inden for ti sekunder for at bekræfte. Ellers udløber bekræftelsen, uden at noget nulstilles.
+
+Hvis QuickZoom ikke kunne læse dine indstillinger, gemmes den oprindelige fil som `settings.json.<id>.bak` i samme mappe, når nulstillingen gemmes.
 
 Nulstilling sætter zoom til 100 %, fjerner aktiv farveinvertering, slår markørforbedring fra og gendanner standardindstillingerne, herunder genveje og sprogvalg. Streng datatilstand slås fra igen. Nulstilling fjerner ikke det installerede program, sletter ikke eksisterende logfiler og deaktiverer ikke automatisk start. Knappen starter heller ikke guiden til første opsætning forfra.
 

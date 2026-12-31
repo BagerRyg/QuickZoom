@@ -87,6 +87,10 @@ internal sealed partial class TrayContext
         };
         ApplyResetDefaultsButtonTheme();
         _resetDefaultsButton.Click += (_, _) => HandleResetDefaultsRequested();
+        _resetDefaultsButton.LostFocus += (_, _) =>
+        {
+            if (_pendingResetDefaultsConfirmation) CancelResetDefaultsConfirmation();
+        };
 
         var form = new SettingsForm(
             palette,
@@ -118,6 +122,14 @@ internal sealed partial class TrayContext
 
         WindowChrome.TrySetDarkTitleBar(form, shouldStageDarkOpen);
         _settingsWindow = form;
+        form.VisibleChanged += (_, _) =>
+        {
+            if (!form.Visible && _pendingResetDefaultsConfirmation) CancelResetDefaultsConfirmation();
+        };
+        form.Deactivate += (_, _) =>
+        {
+            if (_pendingResetDefaultsConfirmation) CancelResetDefaultsConfirmation();
+        };
         form.FormClosed += (_, _) =>
         {
             FlushSettingsSave();
@@ -345,6 +357,7 @@ internal sealed partial class TrayContext
         Add(SettingsPage.Input, "Settings.InvertActivationKey", "Settings.InvertActivationKeyHelp");
         Add(SettingsPage.Input, "Settings.FollowCursorHotkey", "Settings.FollowCursorHotkeyHelp");
         Add(SettingsPage.Input, "Settings.SuppressShortcutKeystrokes", "Settings.SuppressShortcutKeystrokesHelp");
+        Add(SettingsPage.Input, "Settings.EmergencyExit", "Settings.EmergencyExitHelp");
 
         Add(SettingsPage.About, "Settings.AboutBuildStartup", "Settings.AboutDescription");
         Add(SettingsPage.About, "Settings.AboutLocations", "Settings.AboutLocationsHelp");
@@ -801,11 +814,7 @@ internal sealed partial class TrayContext
             _wiggleSpotlightEnabled = value;
             if (!_wiggleSpotlightEnabled)
             {
-                _cursorSpotlightTimer?.Stop();
-                _recentCursorSamples.Clear();
-                _cursorSpotlightVisibleUntilTick = 0;
-                _cursorSpotlightOverlay?.HideSpotlight();
-                RestoreSystemCursorVisibility();
+                StopCursorSpotlight();
             }
 
             SaveSettings();
@@ -1055,6 +1064,7 @@ internal sealed partial class TrayContext
             rightColumnWidth: 96,
             compact: true));
 
+        section.AddRow(CreateInfoRow(L("Settings.EmergencyExit"), "Ctrl+Shift+F11", L("Settings.EmergencyExitHelp")));
         page.AddSection(section);
         return page;
     }

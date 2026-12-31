@@ -16,64 +16,31 @@ internal static class NativeRecoveryChecks
         T Get<T>(string name) => (T)type.GetField(name, Instance)!.GetValue(context)!;
         object? Call(string name, params object?[] values) => type.GetMethod(name, Instance)!.Invoke(context, values);
 
-        using var timer = new System.Windows.Forms.Timer { Interval = 20 };
-        Set("_cursorSpotlightTimer", timer);
-        Set("_cursorEnhancementEnabled", false);
+        Check(type.GetMethod("TryApplyTransparentSystemCursors", Instance) == null &&
+            type.GetMethod("CreateTransparentCursor", BindingFlags.Static | BindingFlags.NonPublic) == null,
+            "wiggle never creates or installs transparent system cursors");
         foreach (bool strict in new[] { false, true })
         {
             Set("_strictDataMode", strict);
-            Set("_cursorSpotlightHidesSystemCursor", true);
-            Set("_cursorSpotlightOverridesSystemCursors", true);
+            Set("_cursorEnhancementEnabled", false);
             Set("_cursorEnhancementApplied", true);
             int attempts = 0;
             Set("_restoreSystemCursors", (Func<bool>)(() => ++attempts >= 3));
-            timer.Start();
+            Set("_cursorSpotlightVisibleUntilTick", Environment.TickCount64 - 1);
             Call("HandleCursorSpotlightTick");
-            Check(attempts == 1 && timer.Enabled && Get<bool>("_cursorSpotlightHidesSystemCursor") &&
-                Get<bool>("_cursorSpotlightOverridesSystemCursors") && Get<bool>("_cursorEnhancementApplied"),
-                "failed cursor restoration retains pending state and its retry timer; strict=" + strict);
-            Call("HandleCursorSpotlightTick");
-            Check(attempts == 2 && timer.Enabled, "cursor restore retries without more mouse movement; strict=" + strict);
-            Call("HandleCursorSpotlightTick");
-            Check(attempts == 3 && !timer.Enabled && !Get<bool>("_cursorSpotlightHidesSystemCursor") &&
-                !Get<bool>("_cursorSpotlightOverridesSystemCursors") && !Get<bool>("_cursorEnhancementApplied"),
-                "successful cursor restoration clears pending state and stops idle retries; strict=" + strict);
+            Call("StopCursorSpotlight");
+            Check(attempts == 0 && Get<bool>("_cursorEnhancementApplied"),
+                "spotlight expiry does not reset a shared cursor scheme, strict=" + strict);
 
-            // A partially installed override can need recovery before the outer hide flag is set.
-            Set("_cursorSpotlightOverridesSystemCursors", true);
-            Set("_restoreSystemCursors", (Func<bool>)(() => false));
-            timer.Stop();
-            Call("RestoreSystemCursorVisibility");
-            Check(timer.Enabled && Get<bool>("_cursorSpotlightOverridesSystemCursors"),
-                "partial cursor overrides remain recoverable after a failed restoration; strict=" + strict);
-
-            Set("_cursorEnhancementEnabled", true);
-            attempts = 0;
-            Set("_restoreSystemCursors", (Func<bool>)(() => { attempts++; return false; }));
-            Call("ApplyCursorEnhancement");
-            Check(attempts == 1 && Get<bool>("_cursorSpotlightOverridesSystemCursors") &&
-                !Get<bool>("_applyingCursorEnhancement"),
-                "cursor enhancement does not use a cursor scheme that failed to restore; strict=" + strict);
-            Set("_cursorEnhancementEnabled", false);
-            Set("_restoreSystemCursors", (Func<bool>)(() => true));
-            Call("HandleCursorSpotlightTick");
-
-            Set("_cursorSpotlightOverridesSystemCursors", true);
-            Set("_cursorSpotlightHidesSystemCursor", true);
-            attempts = 0;
-            Set("_restoreSystemCursors", (Func<bool>)(() => ++attempts >= 3));
             Call("RestoreSystemCursorAtShutdown");
-            Check(attempts == 3 && !Get<bool>("_cursorSpotlightOverridesSystemCursors") &&
-                !Get<bool>("_cursorSpotlightHidesSystemCursor"),
-                "shutdown restores the cursor after two transient native failures; strict=" + strict);
-            Set("_cursorSpotlightOverridesSystemCursors", true);
-            Set("_cursorSpotlightHidesSystemCursor", true);
+            Check(attempts == 3 && !Get<bool>("_cursorEnhancementApplied"),
+                "shutdown retries transient enhancement restore failures, strict=" + strict);
+            Set("_cursorEnhancementApplied", true);
             attempts = 0;
             Set("_restoreSystemCursors", (Func<bool>)(() => { attempts++; return false; }));
             Call("RestoreSystemCursorAtShutdown");
-            Check(attempts == 3 && Get<bool>("_cursorSpotlightOverridesSystemCursors") &&
-                Get<bool>("_cursorSpotlightHidesSystemCursor"),
-                "shutdown bounds permanent restore failures and preserves pending state; strict=" + strict);
+            Check(attempts == 3 && Get<bool>("_cursorEnhancementApplied"),
+                "shutdown bounds permanent restore failures and preserves pending state, strict=" + strict);
             Set("_restoreSystemCursors", (Func<bool>)(() => true));
             Call("RestoreSystemCursorAtShutdown");
         }
