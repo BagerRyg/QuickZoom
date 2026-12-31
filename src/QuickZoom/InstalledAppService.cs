@@ -57,6 +57,20 @@ internal static class InstalledAppService
     private static readonly string LegacyCurrentInstallPointerPath = Path.Combine(StateRoot, "current.txt");
     private const string LocalesFolderName = "locales";
     private const int PreviousManagedVersionRetentionCount = 1;
+    private const string PendingFileName = ".quickzoom-pending";
+
+    // Only the standalone publish includes both the entry assembly and its
+    // desktop runtime. A development apphost alone cannot start at logon.
+#pragma warning disable IL3000 // Location is intentionally empty in bundled assemblies.
+    internal static bool IsStandalonePayload(string? sourceExePath) =>
+        !string.IsNullOrWhiteSpace(sourceExePath) && PathsEqual(sourceExePath, Environment.ProcessPath) &&
+        LooksLikeQuickZoomExecutable(sourceExePath) && typeof(AppInfo).Assembly.Location.Length == 0 &&
+        typeof(object).Assembly.Location.Length == 0 && typeof(Form).Assembly.Location.Length == 0;
+#pragma warning restore IL3000
+
+    internal static bool IsPendingInstall(string exePath) =>
+        IsUnderRoot(Path.GetFullPath(exePath), VersionsRoot) &&
+        File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(exePath))!, PendingFileName));
 
     internal static bool IsSecureInstallPath(string path)
     {
@@ -218,12 +232,8 @@ internal static class InstalledAppService
                 return legacyPointerTarget;
             }
 
-            string? managedInstall = FindNewestExecutableUnder(VersionsRoot);
-            if (!string.IsNullOrWhiteSpace(managedInstall))
-            {
-                return managedInstall;
-            }
-
+            // The secure root contains staged releases. Only an atomically
+            // published pointer identifies a committed version there.
             return FindNewestExecutableUnder(PreviousVersionsRoot) ?? FindNewestExecutableUnder(LegacyVersionsRoot);
         }
         catch
@@ -232,32 +242,30 @@ internal static class InstalledAppService
         }
     }
 
-    internal static bool IsCurrentInstalledExecutablePath(string? exePath)
+    internal static void DiscardPendingInstalls(string? taskTarget)
     {
-        if (string.IsNullOrWhiteSpace(exePath))
+        if (!Directory.Exists(VersionsRoot)) return;
+        RequireProtectedLocation(VersionsRoot);
+        string? committed = ReadInstalledExecutablePointer(CurrentInstallPointerPath, VersionsRoot);
+        foreach (DirectoryInfo directory in new DirectoryInfo(VersionsRoot).EnumerateDirectories())
         {
-            return false;
+            if (!File.Exists(Path.Combine(directory.FullName, PendingFileName)) ||
+                PathsEqual(directory.FullName, Path.GetDirectoryName(committed)) ||
+                PathsEqual(directory.FullName, Path.GetDirectoryName(taskTarget))) continue;
+            TryDeleteManagedVersionDirectory(directory);
         }
-
-        string? installedExePath = GetCurrentInstalledExecutablePath();
-        if (string.IsNullOrWhiteSpace(installedExePath))
-        {
-            return false;
-        }
-
-        return string.Equals(
-            Path.GetFullPath(exePath),
-            Path.GetFullPath(installedExePath),
-            StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool TryPrepareInstalledPayload(string sourceExePath, out string installedExePath, out string? errorMessage)
     {
         installedExePath = sourceExePath;
         errorMessage = null;
+        string? pendingDirectory = null;
 
         try
         {
+            if (!IsStandalonePayload(sourceExePath))
+                throw new InvalidOperationException("Startup installation requires a standalone QuickZoom.exe.");
             sourceExePath = Path.GetFullPath(sourceExePath);
             string sourceDirectory = Path.GetDirectoryName(sourceExePath)
                 ?? throw new InvalidOperationException("Could not determine the source directory.");
@@ -281,7 +289,11 @@ internal static class InstalledAppService
             if (Directory.Exists(targetDirectory) || File.Exists(targetDirectory))
                 throw new IOException("The install destination already exists.");
             Directory.CreateDirectory(targetDirectory);
+            pendingDirectory = targetDirectory;
             HardenInstallDirectory(targetDirectory);
+            string marker = Path.Combine(targetDirectory, PendingFileName);
+            using (File.Create(marker)) { }
+            HardenInstallFile(marker);
 
             foreach ((string sourcePath, string relativePath) in EnumeratePayloadFiles(sourceExePath, sourceDirectory))
             {
@@ -314,14 +326,34 @@ internal static class InstalledAppService
             // Staging must leave the working install and its startup task intact.
             // Publish the pointer and prune versions only after task registration
             // has been read back successfully.
-            return File.Exists(installedExePath);
+            if (!IsSecureInstallPath(installedExePath) ||
+                !PayloadMetadataMatches(sourceExePath, installedExePath) ||
+                StartupTaskService.GetExecutableBuildNumber(installedExePath) != AppInfo.BuildNumber ||
+                !CanStartStandalone(installedExePath))
+                throw new IOException("The staged QuickZoom payload is incomplete.");
+            return true;
         }
         catch (Exception ex)
         {
+            if (pendingDirectory != null)
+                TryDeleteManagedVersionDirectory(new DirectoryInfo(pendingDirectory));
             errorMessage = ex.Message;
             ErrorLog.Write("InstalledAppService", ex);
             return false;
         }
+    }
+
+    private static bool CanStartStandalone(string stagedPath)
+    {
+        using Process? probe = Process.Start(new ProcessStartInfo
+        {
+            FileName = stagedPath,
+            WorkingDirectory = Path.GetDirectoryName(stagedPath)!,
+            Arguments = Program.VerifyStandaloneFlag,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+        return probe != null && probe.WaitForExit(15000) && probe.ExitCode == 0;
     }
 
     internal static bool TryCommitInstalledPayload(string installedExePath, out string? errorMessage)
@@ -330,7 +362,7 @@ internal static class InstalledAppService
         string? pointerTemp = null;
         try
         {
-            if (!IsSecureInstallPath(installedExePath))
+            if (!IsPendingInstall(installedExePath) || !IsSecureInstallPath(installedExePath))
                 throw new IOException("The staged install is not protected.");
             string targetDirectory = Path.GetDirectoryName(Path.GetFullPath(installedExePath))!;
             LocalStorage.RequireLocalPath(CurrentInstallPointerPath);
@@ -338,12 +370,19 @@ internal static class InstalledAppService
             string? previousVersionDirectory = previousExePath == null ? null : Path.GetDirectoryName(previousExePath);
             pointerTemp = Path.Combine(InstallRoot, Guid.NewGuid().ToString("N") + ".tmp");
             using (var pointerStream = new FileStream(pointerTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(pointerStream))
+            {
+                using var writer = new StreamWriter(pointerStream);
                 writer.Write(installedExePath);
+                writer.Flush();
+                pointerStream.Flush(flushToDisk: true);
+            }
             HardenInstallFile(pointerTemp);
+            // Commit last. A failed operation above leaves the prior pointer
+            // in place, and cleanup errors below never undo a valid commit.
             File.Move(pointerTemp, CurrentInstallPointerPath, overwrite: true);
-            HardenInstallDirectory(targetDirectory);
-            HardenInstallFile(CurrentInstallPointerPath);
+            pointerTemp = null;
+            try { File.Delete(Path.Combine(targetDirectory, PendingFileName)); }
+            catch (Exception ex) { ErrorLog.Write("InstalledAppService.MarkerCleanup", ex); }
             CleanupOldManagedVersions(targetDirectory, previousVersionDirectory);
             return true;
         }
@@ -414,16 +453,8 @@ internal static class InstalledAppService
     {
         yield return (sourceExePath, Path.GetFileName(sourceExePath));
 
-        string baseName = Path.GetFileNameWithoutExtension(sourceExePath);
-        foreach (string extension in new[] { ".runtimeconfig.json", ".deps.json" })
-        {
-            string candidate = Path.Combine(sourceDirectory, baseName + extension);
-            if (File.Exists(candidate))
-            {
-                yield return (candidate, Path.GetFileName(candidate));
-            }
-        }
-
+        // Runtimeconfig, deps and managed assemblies are embedded. Do not copy
+        // unrelated sidecars from the folder containing the standalone build.
         string localesDirectory = Path.Combine(sourceDirectory, LocalesFolderName);
         if (!Directory.Exists(localesDirectory))
         {
@@ -507,7 +538,9 @@ internal static class InstalledAppService
     {
         try
         {
-            if (!IsUnderRoot(Path.GetFullPath(directory.FullName), VersionsRoot))
+            string[] name = directory.Name.Split('-');
+            if (name.Length != 2 || !Version.TryParse(name[0], out _) || !Guid.TryParseExact(name[1], "N", out _) ||
+                !PathsEqual(directory.Parent?.FullName, VersionsRoot))
             {
                 return;
             }

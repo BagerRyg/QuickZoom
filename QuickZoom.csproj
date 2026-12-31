@@ -8,8 +8,8 @@
     <PlatformTarget>x64</PlatformTarget>
     <RollForward>Major</RollForward>
     <Version>3.5.0</Version>
-    <FileVersion>3.5.0.361</FileVersion>
-    <InformationalVersion>3.5.0.361</InformationalVersion>
+    <FileVersion>3.5.0.362</FileVersion>
+    <InformationalVersion>3.5.0.362</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyVersion>3.5.0.0</AssemblyVersion>
     <ApplicationIcon>assets\icons\magnifier-dark.ico</ApplicationIcon>

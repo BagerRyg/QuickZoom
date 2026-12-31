@@ -32,10 +32,17 @@ internal sealed partial class TrayContext
     private static readonly IntPtr ShortcutReplayExtraInfo = new(unchecked((long)0x515A535550505245UL));
     private readonly HashSet<int> _pressedEnableKeys = new();
     private readonly HashSet<int> _pressedControlKeys = new();
+    private readonly HashSet<int> _pressedShiftKeys = new();
+    private readonly HashSet<int> _forwardedShortcutKeys = new();
     private readonly HashSet<int> _expiredActivationUps = new();
     private System.Windows.Forms.Timer? _activationTimer;
+    private System.Windows.Forms.Timer? _inputHealthTimer;
+    private long _lastInputPumpTick;
+    private Exception? _inputFailure;
     private bool _activationCheckPosted;
     private long _lastActivationUse;
+    private static TrayContext? _pendingHookDetach;
+    private Func<IntPtr, bool> _removeInputHook = UnhookWindowsHookEx;
     private Func<Array, uint>? _shortcutInputSender = null;
     private Func<Keys, bool>? _captureSideButton;
     private Keys _heldActivationButton;
@@ -43,6 +50,7 @@ internal sealed partial class TrayContext
     private int? _pendingZoomPercent;
     private ZoomMode? _pendingZoomMode;
     private bool _pendingInvertToggle;
+    private bool _pendingFollowToggle;
     private bool _magnifierUpdatePosted;
 
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -56,6 +64,9 @@ internal sealed partial class TrayContext
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
 
     [DllImport("user32.dll")]
     private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
@@ -135,6 +146,10 @@ internal sealed partial class TrayContext
 
     private void InstallHook()
     {
+        // Practice and the resident context use the same STA. Never replace a
+        // registration with an unresolved lifetime in this process.
+        if (_pendingHookDetach != null && !_pendingHookDetach.TryDetachHooks())
+            throw new InvalidOperationException(L("Error.MouseHookFailed"));
         _proc = HookCallback;
         _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
         if (_hook == IntPtr.Zero)
@@ -143,14 +158,8 @@ internal sealed partial class TrayContext
         }
     }
 
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int virtualKey);
-
     private void InstallKeyboardHook()
     {
-        _activationTimer = new System.Windows.Forms.Timer { Interval = 125 };
-        _activationTimer.Tick += (_, _) => ReconcileActivation(Environment.TickCount64,
-            static key => GetAsyncKeyState(key) < 0);
         _kbdProc = KeyboardHookCallback;
         _kbdHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbdProc, GetModuleHandle(null), 0);
         if (_kbdHook == IntPtr.Zero)
@@ -159,23 +168,90 @@ internal sealed partial class TrayContext
         }
     }
 
+    private void StartInputTimers()
+    {
+        _activationTimer = new System.Windows.Forms.Timer { Interval = 125 };
+        _activationTimer.Tick += (_, _) => ReconcileActivation(Environment.TickCount64,
+            static key => GetAsyncKeyState(key) < 0);
+        _inputHealthTimer = new System.Windows.Forms.Timer { Interval = 500 };
+        _lastInputPumpTick = Environment.TickCount64;
+        _inputHealthTimer.Tick += (_, _) => RunGuarded("Input.Recovery",
+            () => CheckInputPump(Environment.TickCount64, ReattachHooks));
+        _inputHealthTimer.Start();
+    }
+
+    // Windows can silently retire either hook while the owner thread is busy.
+    // Reconnect once after a prolonged gap, even if no more callbacks arrive.
+    private void CheckInputPump(long now, Action reconnect)
+    {
+        if (_runtimeStopped || _emergencyExit?.Requested == true) return;
+        if (_inputFailure != null) throw new InvalidOperationException("Input callback failed.", _inputFailure);
+        long gap = now - _lastInputPumpTick;
+        _lastInputPumpTick = now;
+        if (gap < 1000) return;
+        ResetShortcutState();
+        reconnect();
+    }
+
+    private void ReattachHooks()
+    {
+        if (!TryDetachHooks()) throw new InvalidOperationException("Input hooks could not be released.");
+        InstallHook();
+        InstallKeyboardHook();
+    }
+
+    private void UninstallInputHooks()
+    {
+        try { TryDetachHooks(); }
+        finally
+        {
+            _inputHealthTimer?.Dispose();
+            _inputHealthTimer = null;
+            _activationTimer?.Dispose();
+            _activationTimer = null;
+        }
+    }
+
+    private bool TryDetachHooks()
+    {
+        if (_hook == IntPtr.Zero && _kbdHook == IntPtr.Zero) return true;
+        // A failed unhook can leave Windows holding a delegate pointer. Root
+        // its stopped, pass-through owner until both removals are resolved.
+        _pendingHookDetach = this;
+        DetachHook(ref _hook, "Shutdown.MouseHook");
+        DetachHook(ref _kbdHook, "Shutdown.KeyboardHook");
+        if (_hook != IntPtr.Zero || _kbdHook != IntPtr.Zero) return false;
+        _pendingHookDetach = null;
+        return true;
+    }
+
+    private void DetachHook(ref IntPtr handle, string source)
+    {
+        const int ErrorInvalidHookHandle = 1404;
+        if (handle == IntPtr.Zero) return;
+        if (!_removeInputHook(handle))
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error != ErrorInvalidHookHandle)
+            {
+                ErrorLog.Write(source, new Win32Exception(error));
+                return;
+            }
+        }
+        handle = IntPtr.Zero;
+    }
+
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (_runtimeStopped || _emergencyExit?.Requested == true) return CallNextHookEx(_hook, nCode, wParam, lParam);
+        if (_runtimeStopped || _inputFailure != null || _trayRecoveryPrompt || _emergencyExit?.Requested == true)
+            return CallNextHookEx(_hook, nCode, wParam, lParam);
         try
         {
             return HookCallbackCore(nCode, wParam, lParam);
         }
         catch (Exception ex)
         {
-            _wheelDeltaRemainder = 0;
-            _leftMouseButtonPressed = false;
-            _rightMouseButtonPressed = false;
-            _zoomModeMouseChordTriggered = false;
-            _suppressLeftMouseButtonUp = false;
-            _suppressRightMouseButtonUp = false;
-            ResetMouseActivation();
-            ErrorLog.WriteThrottled("MouseHook", ex);
+            _inputFailure = ex;
             return CallNextHookEx(_hook, nCode, wParam, lParam);
         }
     }
@@ -204,15 +280,23 @@ internal sealed partial class TrayContext
                 HandleSideButton(SideButtonFromData(data.mouseData), message == WM_XBUTTONDOWN))
                 return (IntPtr)1;
 
-            if (message == WM_MBUTTONUP && _suppressedShortcutKeyUps.Remove((int)Keys.MButton))
-                return (IntPtr)1;
-
-            if (message == WM_MBUTTONDOWN && _invertEnabled && MouseShortcutsAllowed() && _enableKeyPressed)
+            if (message == WM_MBUTTONUP)
             {
-                MarkEnableKeyUsedByQuickZoom();
-                if (_suppressedShortcutKeyUps.Add((int)Keys.MButton))
+                _forwardedShortcutKeys.Remove((int)Keys.MButton);
+                if (_suppressedShortcutKeyUps.Remove((int)Keys.MButton)) return (IntPtr)1;
+            }
+            if (message == WM_MBUTTONDOWN)
+            {
+                if (_suppressedShortcutKeyUps.Contains((int)Keys.MButton)) return (IntPtr)1;
+                if (_invertEnabled && MouseShortcutsAllowed() && _enableKeyPressed &&
+                    !_forwardedShortcutKeys.Contains((int)Keys.MButton))
+                {
+                    MarkEnableKeyUsedByQuickZoom();
+                    _suppressedShortcutKeyUps.Add((int)Keys.MButton);
                     QueueMagnifierUpdate(invert: true);
-                return (IntPtr)1;
+                    return (IntPtr)1;
+                }
+                _forwardedShortcutKeys.Add((int)Keys.MButton);
             }
 
             if (message == WM_MOUSEWHEEL)
@@ -244,7 +328,8 @@ internal sealed partial class TrayContext
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (_runtimeStopped || _emergencyExit?.Requested == true) return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        if (_runtimeStopped || _inputFailure != null || _trayRecoveryPrompt || _emergencyExit?.Requested == true)
+            return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
         try
         {
             IntPtr result = KeyboardHookCallbackCore(nCode, wParam, lParam);
@@ -253,16 +338,7 @@ internal sealed partial class TrayContext
         }
         catch (Exception ex)
         {
-            ResetTrackedModifierKeys();
-            _invertKeyPressed = false;
-            _followCursorKeyPressed = false;
-            _zoomModeCycleKeyPressed = false;
-            _controlKeyPressed = false;
-            _altGrPressed = false;
-            ResetEnableKeySuppressionState();
-            _suppressedShortcutKeyUps.Clear();
-            _wheelDeltaRemainder = 0;
-            ErrorLog.WriteThrottled("KeyboardHook", ex);
+            _inputFailure = ex;
             return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
         }
     }
@@ -285,31 +361,39 @@ internal sealed partial class TrayContext
         if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
         {
             _expiredActivationUps.Remove(vk);
-            // Never bypass an activation release just because focus changed.
+            if (_forwardedShortcutKeys.Contains(vk))
+                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+            if (_suppressedShortcutKeyUps.Contains(vk) &&
+                (Keys)vk is not (Keys.Add or Keys.Subtract or Keys.OemMinus or Keys.Oemplus))
+                return (IntPtr)1;
+
+            // Foreground exceptions only apply to new presses. Releases still
+            // have to retire a binding acquired before the focus change.
             if ((_captureSideButton != null || vk == (int)Keys.PrintScreen) && IsQuickZoomForeground() &&
                 !_pressedEnableKeys.Contains(vk) && !_suppressedShortcutKeyUps.Contains(vk))
-                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-
-            // Windows cannot see a withheld Ctrl or Shift. Deliver the emergency
-            // signal to the same independent listener in this one case.
-            if (vk == (int)Keys.F11 && _emergencyExit != null)
-            {
-                bool withheld = _enableKeyDownSuppressed && !_replayedEnableKeyDown;
-                bool ctrl = withheld && IsControlKey(_suppressedEnableVirtualKey);
-                bool shift = withheld && IsEnableKeyMatch(Keys.ShiftKey, _suppressedEnableVirtualKey);
-                if ((ctrl || GetAsyncKeyState((int)Keys.ControlKey) < 0) &&
-                    (shift || GetAsyncKeyState((int)Keys.ShiftKey) < 0))
-                {
-                    if (!ctrl && !shift) return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-                    _emergencyExit.RequestFromHook();
-                    return (IntPtr)1;
-                }
-            }
+                return ForwardShortcut(vk, nCode, wParam, lParam);
 
             if (IsControlKey(vk))
             {
                 _pressedControlKeys.Add(vk);
                 _controlKeyPressed = true;
+            }
+            if (IsEnableKeyMatch(Keys.ShiftKey, vk))
+                _pressedShiftKeys.Add(vk);
+
+            if (_controlKeyPressed && _pressedShiftKeys.Count != 0 && vk == (int)Keys.F11)
+            {
+                // The emergency listener normally receives WM_HOTKEY. If a
+                // withheld modifier could not be replayed, Windows cannot
+                // recognize the chord, so notify that same listener directly.
+                if (_enableKeyDownSuppressed && !_replayedEnableKeyDown &&
+                    ShortcutKeyConflictId(_enableKey) is Keys.ControlKey or Keys.ShiftKey)
+                {
+                    _emergencyExit?.RequestFromHook();
+                    _suppressedShortcutKeyUps.Add(vk);
+                    return (IntPtr)1;
+                }
+                return ForwardShortcut(vk, nCode, wParam, lParam);
             }
 
             if (vk == (int)Keys.RMenu && _controlKeyPressed)
@@ -320,7 +404,7 @@ internal sealed partial class TrayContext
                     return (IntPtr)1;
                 }
 
-                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                return ForwardShortcut(vk, nCode, wParam, lParam);
             }
 
             if (_altGrPressed)
@@ -330,14 +414,14 @@ internal sealed partial class TrayContext
                     return (IntPtr)1;
                 }
 
-                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                return ForwardShortcut(vk, nCode, wParam, lParam);
             }
 
             if (_controlKeyPressed &&
                 IsAltEnableKey() &&
                 IsEnableKeyMatch(_enableKey, vk))
             {
-                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                return ForwardShortcut(vk, nCode, wParam, lParam);
             }
 
             if (IsEnableKeyMatch(_enableKey, vk))
@@ -345,7 +429,9 @@ internal sealed partial class TrayContext
                 bool firstKeyDown = _pressedEnableKeys.Add(vk);
                 BeginActivation();
 
-                if (_suppressShortcutKeystrokes)
+                // A priority change applies to the next physical press only.
+                if (_enableKeyDownSuppressed || (_suppressShortcutKeystrokes && firstKeyDown &&
+                    !(_controlKeyPressed && _pressedShiftKeys.Count != 0)))
                 {
                     if (_enableKeyDownSuppressed && vk != _suppressedEnableVirtualKey)
                     {
@@ -356,7 +442,7 @@ internal sealed partial class TrayContext
                             _ = TryReplaySuppressedEnableKeyDown();
                         }
 
-                        return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                        return ForwardShortcut(vk, nCode, wParam, lParam);
                     }
 
                     if (!_enableKeyDownSuppressed && firstKeyDown)
@@ -376,6 +462,16 @@ internal sealed partial class TrayContext
                         return (IntPtr)1;
                     }
                 }
+                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+            }
+
+            if (_enableKeyPressed && (IsProtectedAltShortcut(vk) ||
+                IsReservedShortcut(_enableKey, (Keys)vk) ||
+                (_controlKeyPressed && vk == (int)Keys.F && IsQuickZoomForeground())))
+            {
+                if (_suppressedShortcutKeyUps.Contains(vk)) return (IntPtr)1;
+                if (TryReplaySuppressedEnableKeyWith(data)) return (IntPtr)1;
+                return ForwardShortcut(vk, nCode, wParam, lParam);
             }
 
             bool zoomModeCyclePressed = KeyboardShortcutsAllowed() &&
@@ -393,16 +489,6 @@ internal sealed partial class TrayContext
                 MarkEnableKeyUsedByQuickZoom();
                 _suppressedShortcutKeyUps.Add(vk);
                 return (IntPtr)1;
-            }
-
-            if (_enableKeyPressed && IsProtectedAltShortcut(vk))
-            {
-                if (TryReplaySuppressedEnableKeyWith(data))
-                {
-                    return (IntPtr)1;
-                }
-
-                return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
             }
 
             bool invertKeyPressed = _invertEnabled &&
@@ -434,7 +520,7 @@ internal sealed partial class TrayContext
                 if (!_followCursorKeyPressed)
                 {
                     _followCursorKeyPressed = true;
-                    SetFollowCursor(!_followCursor);
+                    QueueMagnifierUpdate(follow: true);
                 }
 
                 MarkEnableKeyUsedByQuickZoom();
@@ -475,16 +561,17 @@ internal sealed partial class TrayContext
 
             if (_enableKeyPressed &&
                 _enableKeyDownSuppressed &&
-                !_enableKeyUsedByQuickZoom &&
                 !_replayedEnableKeyDown &&
                 TryReplaySuppressedEnableKeyWith(data))
             {
                 return (IntPtr)1;
             }
+            return ForwardShortcut(vk, nCode, wParam, lParam);
         }
         else if (message == WM_KEYUP || message == WM_SYSKEYUP)
         {
-            if (_expiredActivationUps.Remove(vk)) return (IntPtr)1;
+            _forwardedShortcutKeys.Remove(vk);
+            _pressedShiftKeys.Remove(vk);
             if (vk == (int)Keys.RMenu && _altGrPressed)
             {
                 _altGrPressed = false;
@@ -496,9 +583,9 @@ internal sealed partial class TrayContext
                 _controlKeyPressed = _pressedControlKeys.Count > 0;
             }
 
-            if (IsEnableKeyMatch(_enableKey, vk))
+            if (_expiredActivationUps.Remove(vk)) return (IntPtr)1;
+            if (_pressedEnableKeys.Remove(vk))
             {
-                _pressedEnableKeys.Remove(vk);
                 _enableKeyPressed = _pressedEnableKeys.Count > 0;
                 if (!_enableKeyPressed)
                 {
@@ -545,6 +632,21 @@ internal sealed partial class TrayContext
         }
 
         return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+    }
+
+    // A repeat may arrive after activation, focus or the preference has changed.
+    // Remember only relevant keys until release, never their data or sequence.
+    private IntPtr ForwardShortcut(int vk, int code, IntPtr message, IntPtr data)
+    {
+        RememberForwardedKey(vk);
+        return CallNextHookEx(_kbdHook, code, message, data);
+    }
+
+    private void RememberForwardedKey(int vk)
+    {
+        if (IsEnableKeyMatch(_enableKey, vk) || IsInvertKeyMatch(vk) || IsFollowCursorKeyMatch(vk) ||
+            (Keys)vk is Keys.Z or Keys.Add or Keys.Subtract or Keys.OemMinus or Keys.Oemplus)
+            _forwardedShortcutKeys.Add(vk);
     }
 
     private static bool IsEnableKeyMatch(Keys enableKey, int vk)
@@ -640,6 +742,7 @@ internal sealed partial class TrayContext
         if (released == 0) return;
         _pressedEnableKeys.Remove(released);
         _pressedControlKeys.Remove(released);
+        _pressedShiftKeys.Remove(released);
         _controlKeyPressed = _pressedControlKeys.Count > 0;
         if (_enableKeyDownSuppressed && released == _suppressedEnableVirtualKey)
         {
@@ -685,13 +788,33 @@ internal sealed partial class TrayContext
 
     private void ResetTrackedModifierKeys()
     {
+        _activationTimer?.Stop();
         ResetMouseActivation();
         ClearPendingMagnifierUpdate();
         _pressedEnableKeys.Clear();
         _pressedControlKeys.Clear();
+        _pressedShiftKeys.Clear();
+        _forwardedShortcutKeys.Clear();
+        _expiredActivationUps.Clear();
         _enableKeyPressed = false;
         _controlKeyPressed = false;
         _altGrPressed = false;
+    }
+
+    private void ResetShortcutState()
+    {
+        ResetTrackedModifierKeys();
+        ResetEnableKeySuppressionState();
+        _suppressedShortcutKeyUps.Clear();
+        _invertKeyPressed = false;
+        _followCursorKeyPressed = false;
+        _zoomModeCycleKeyPressed = false;
+        _leftMouseButtonPressed = false;
+        _rightMouseButtonPressed = false;
+        _zoomModeMouseChordTriggered = false;
+        _suppressLeftMouseButtonUp = false;
+        _suppressRightMouseButtonUp = false;
+        _wheelDeltaRemainder = 0;
     }
 
     private bool TryReplaySuppressedEnableKeyDown()
@@ -716,10 +839,14 @@ internal sealed partial class TrayContext
 
     private bool TryReplaySuppressedEnableKeyWith(KBDLLHOOKSTRUCT currentKey)
     {
-        if (!_enableKeyDownSuppressed || _replayedEnableKeyDown || _enableKeyUsedByQuickZoom)
+        if (!_enableKeyDownSuppressed || _replayedEnableKeyDown)
         {
             return false;
         }
+
+        bool modifier = ShortcutKeyConflictId((Keys)_suppressedEnableVirtualKey) is
+            Keys.Menu or Keys.ControlKey or Keys.ShiftKey or Keys.LWin;
+        if (_enableKeyUsedByQuickZoom && !modifier) return false;
 
         uint sent = SendShortcutInputs(
             CreateKeyboardInput(
@@ -735,6 +862,14 @@ internal sealed partial class TrayContext
         if (sent > 0)
         {
             _replayedEnableKeyDown = true;
+            RememberForwardedKey((int)currentKey.vkCode);
+        }
+        else if (modifier)
+        {
+            // Never turn a blocked Ctrl+S or Alt+Tab into an unmodified key.
+            _enableKeyUsedByQuickZoom = true;
+            _suppressedShortcutKeyUps.Add((int)currentKey.vkCode);
+            return true;
         }
 
         return sent == 2;
@@ -816,12 +951,12 @@ internal sealed partial class TrayContext
 
     private bool IsInvertKeyMatch(int vk)
     {
-        return vk == (int)_invertKey;
+        return IsEnableKeyMatch(_invertKey, vk);
     }
 
     private bool IsFollowCursorKeyMatch(int vk)
     {
-        return vk == (int)_followCursorKey;
+        return IsEnableKeyMatch(_followCursorKey, vk);
     }
 
     internal static Keys SideButtonFromData(int data) => (data >> 16) switch
@@ -834,9 +969,9 @@ internal sealed partial class TrayContext
     private bool HandleSideButton(Keys button, bool down)
     {
         if (button == Keys.None) return false;
-        if (down) _expiredActivationUps.Remove((int)button);
         if (!down)
         {
+            _forwardedShortcutKeys.Remove((int)button);
             if (_expiredActivationUps.Remove((int)button)) return true;
             if (_heldActivationButton != button) return _suppressedShortcutKeyUps.Remove((int)button);
 
@@ -849,6 +984,8 @@ internal sealed partial class TrayContext
             return SendShortcutInputs(MouseInput(MOUSEEVENTF_XDOWN, id), MouseInput(MOUSEEVENTF_XUP, id)) != 1;
         }
 
+        _expiredActivationUps.Remove((int)button);
+        if (_forwardedShortcutKeys.Contains((int)button)) return false;
         if (_heldActivationButton == button || _suppressedShortcutKeyUps.Contains((int)button)) return true;
         if (_captureSideButton?.Invoke(button) == true)
         {
@@ -864,13 +1001,16 @@ internal sealed partial class TrayContext
             return true;
         }
 
-        if (!_enableKeyPressed || !MouseShortcutsAllowed()) return false;
         bool invert = _invertEnabled && button == _invertKey;
-        if (!invert && button != _followCursorKey) return false;
+        if (!_enableKeyPressed || !MouseShortcutsAllowed() || (!invert && button != _followCursorKey))
+        {
+            _forwardedShortcutKeys.Add((int)button);
+            return false;
+        }
         _suppressedShortcutKeyUps.Add((int)button);
         MarkEnableKeyUsedByQuickZoom();
         if (invert) QueueMagnifierUpdate(invert: true);
-        else SetFollowCursor(!_followCursor);
+        else QueueMagnifierUpdate(follow: true);
         return true;
     }
 
@@ -903,6 +1043,7 @@ internal sealed partial class TrayContext
         // A new press supersedes an orphaned release from a prior gesture.
         if (message == WM_LBUTTONDOWN)
         {
+            if (_leftMouseButtonPressed && !_suppressLeftMouseButtonUp) return false;
             _suppressLeftMouseButtonUp = false;
             _leftMouseButtonPressed = true;
         }
@@ -912,6 +1053,7 @@ internal sealed partial class TrayContext
         }
         else if (message == WM_RBUTTONDOWN)
         {
+            if (_rightMouseButtonPressed && !_suppressRightMouseButtonUp) return false;
             _suppressRightMouseButtonUp = false;
             _rightMouseButtonPressed = true;
         }
@@ -937,6 +1079,7 @@ internal sealed partial class TrayContext
 
             if (_leftMouseButtonPressed &&
                 _rightMouseButtonPressed &&
+                _suppressLeftMouseButtonUp && _suppressRightMouseButtonUp &&
                 !_zoomModeMouseChordTriggered)
             {
                 _zoomModeMouseChordTriggered = true;
@@ -982,11 +1125,12 @@ internal sealed partial class TrayContext
         _pendingZoomPercent = null;
         _pendingZoomMode = null;
         _pendingInvertToggle = false;
+        _pendingFollowToggle = false;
     }
 
     // Hooks and the dispatcher share a thread. Always post, even on that thread:
     // magnifier startup, teardown and cursor restoration must run after the hook returns.
-    private void QueueMagnifierUpdate(int detents = 0, bool invert = false)
+    private void QueueMagnifierUpdate(int detents = 0, bool invert = false, bool follow = false)
     {
         if (detents != 0)
         {
@@ -994,8 +1138,9 @@ internal sealed partial class TrayContext
             _pendingZoomPercent = Math.Clamp(start + detents * _stepPercent, MinPercent, _maxPercent);
         }
         _pendingInvertToggle ^= invert;
+        _pendingFollowToggle ^= follow;
         if (_magnifierUpdatePosted || _runtimeStopped ||
-            (!_pendingZoomPercent.HasValue && !_pendingZoomMode.HasValue && !_pendingInvertToggle))
+            (!_pendingZoomPercent.HasValue && !_pendingZoomMode.HasValue && !_pendingInvertToggle && !_pendingFollowToggle))
             return;
 
         _magnifierUpdatePosted = true;
@@ -1013,10 +1158,12 @@ internal sealed partial class TrayContext
         int? target = _enabled ? _pendingZoomPercent : null;
         ZoomMode? mode = _pendingZoomMode;
         bool invert = _invertEnabled && _pendingInvertToggle;
+        bool follow = _pendingFollowToggle;
         ClearPendingMagnifierUpdate();
         try
         {
-            if (_runtimeStopped) return;
+            if (_runtimeStopped || _emergencyExit?.Requested == true) return;
+            if (follow) SetFollowCursor(!_followCursor);
             if (invert) _invertColors = !_invertColors;
             if (mode.HasValue && mode.Value != _zoomMode)
             {
@@ -1034,7 +1181,7 @@ internal sealed partial class TrayContext
                 RefreshMenuAndTrayUi();
             }
         }
-        catch (Exception ex) { ErrorLog.WriteThrottled("Magnification.Shortcut", ex); }
+        catch (Exception ex) { HandleRuntimeFailure("Magnification.Shortcut", ex); }
         finally
         {
             // Native calls can pump messages. Drain any new input in a later pass.
@@ -1051,6 +1198,7 @@ internal sealed partial class TrayContext
             bool starting = _zoomPercent <= 100 && newTarget > 100;
             if (starting) _zoomPercent = 101;
             if (starting || effectChanged) ApplyTransformCurrentPoint();
+            if (_magnifierFailureNotificationPending || (starting && _zoomPercent <= MinPercent)) return;
 
             if (GetCursorPos(out var animPt))
             {

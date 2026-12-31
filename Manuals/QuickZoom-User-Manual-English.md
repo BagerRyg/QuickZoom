@@ -1,12 +1,12 @@
 # QuickZoom user manual
 
-**For QuickZoom 3.5.0, build 361 · Windows 10/11, 64-bit**
+**For QuickZoom 3.5.0, build 362 · Windows 10/11, 64-bit**
 
 [Læs manualen på dansk](QuickZoom-Brugervejledning-Dansk.md)
 
 We built QuickZoom to make small text, buttons, and other screen details easier to see. It enlarges what is on your screen without changing the font size or layout saved in your documents. You can enlarge the whole screen, use a moving lens, or keep an enlarged view along a screen edge.
 
-This manual describes the controls in build 361. An older download may look different. You can find your version under **Open Settings → About**.
+This manual describes the controls in build 362. An older download may look different. You can find your version under **Open Settings → About**.
 
 ## Contents
 
@@ -54,6 +54,8 @@ If nothing changes, open QuickZoom's tray menu and check that **Magnification** 
 Press **Ctrl+Shift+F11** to quit QuickZoom if you cannot reach the tray. If QuickZoom stops responding, you can confirm a forced exit. Unsaved preferences may be lost. **Escape** normally closes menus or Settings and leaves magnification active.
 
 If Windows cannot detect that you are holding an activation key or side button, QuickZoom may release the shortcut after five idle seconds. Release the key or button and press it again to continue.
+
+**Pen and touch** — Use a mouse or keyboard to select magnified controls. In the portable build a tap can activate the control at the original desktop position. Choose **No** at the warning to return to 100%.
 
 ## 2. Get QuickZoom ready
 
@@ -312,9 +314,9 @@ Recognised QuickZoom action keys can still be captured with priority off. This s
 3. The dialog closes and the key is applied immediately.
 4. Check for a warning or red conflict message, then try the action.
 
-**To cancel key capture, click the dialog's X before pressing a key. Do not press Escape: in this build, Escape can become the selected shortcut key.**
+**Press Escape or click X to cancel key capture.**
 
-Keep the three configurable keys different. Avoid Z as a configurable key because it is also the fixed mode-switch action; avoid +/− as the activation key because they are zoom actions. A warning or conflict message in Settings does not necessarily stop a problematic choice from being saved. Choose another key if a warning appears or an action stops working.
+Choose three distinct keys. QuickZoom rejects reserved combinations such as Alt+F4 and Alt+Tab. Ctrl+F opens search in Settings even when you assign those keys to a QuickZoom action.
 
 Alt is a practical starting point. Ordinary letter keys can interfere with typing; Caps Lock changes capital-letter mode; Windows keys may conflict with Windows; Fn depends on your keyboard. AltGr is not a substitute for Alt. You can return the defaults individually by selecting Alt, I, and F.
 
@@ -416,7 +418,7 @@ Lens can help you point out a small interface detail while leaving the rest of t
 | **Turning Magnification Off did not restore normal colours.** | Turn Invert colours Off too. Zoom and inversion are separate controls. |
 | **Alt opens another app's menu or a shortcut conflicts.** | Try Give QuickZoom shortcuts priority, or change the conflicting key. For Alt+F/File-menu conflicts, change the pause/resume key or choose Mouse only shortcuts if suitable. |
 | **Mouse clicks act strangely while zooming.** | Release the activation key before normal clicking. Holding it enables the left+right-button mode gesture. |
-| **A shortcut stopped working after I changed its key.** | Review the key buttons and warning messages. Choose distinct keys; restore Alt/I/F if unsure. If Escape was accidentally captured, select the desired key again. |
+| **A shortcut stopped working after I changed its key.** | Review the key buttons and warning messages. Choose distinct keys; restore Alt/I/F if unsure. |
 | **Zoom works in ordinary apps but not an administrator app.** | Configure automatic startup under About and approve the Windows prompt. Save your work, then sign out of Windows and sign back in so the configured task launches QuickZoom. Ask IT if you cannot approve setup. |
 | **My cursor size/colours do not change.** | Enable Cursor enhancement; the preview works even when enhancement is off. Allow a moment for changes. Apps with their own pointer may not use the enhanced Windows pointer. |
 | **The pointer looks wrong.** | Try Reset Cursor in the tray. To remove QuickZoom's enhancement, turn Cursor enhancement off. If needed, quit QuickZoom and reselect your cursor scheme in Windows. |

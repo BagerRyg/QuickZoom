@@ -117,7 +117,7 @@ internal sealed partial class TrayContext
         _iconRef ??= LoadEmbeddedIconBySuffix("magnifier-dark.ico");
         if (_iconRef != null)
         {
-            form.Icon = (Icon)_iconRef.Clone();
+            form.Icon = _iconRef;
         }
 
         WindowChrome.TrySetDarkTitleBar(form, shouldStageDarkOpen);
@@ -132,7 +132,7 @@ internal sealed partial class TrayContext
         };
         form.FormClosed += (_, _) =>
         {
-            FlushSettingsSave();
+            if (!_runtimeStopped) QueueSettingsSave();
             if (_resetDefaultsConfirmTimer != null)
             {
                 _resetDefaultsConfirmTimer.Stop();
@@ -909,7 +909,7 @@ internal sealed partial class TrayContext
         {
             _language = UiText.ParseLanguageDisplayName(_language, value);
             SaveSettings();
-            FlushSettingsSave();
+            QueueSettingsSave();
             RefreshMenuAndTrayUi(rebuildPopup: true);
             if (_settingsWindow != null && !_settingsWindow.IsDisposed)
             {
@@ -932,7 +932,7 @@ internal sealed partial class TrayContext
             _uiFontSize = nextSize;
             ApplyUiFontScale();
             SaveSettings();
-            FlushSettingsSave();
+            QueueSettingsSave();
             RefreshMenuAndTrayUi(rebuildPopup: true);
             RefreshSettingsWindow(SettingsPage.Appearance);
         }, rightColumnWidth: 260));
@@ -987,8 +987,7 @@ internal sealed partial class TrayContext
                 }
 
                 _enableKey = key.Value;
-                ResetTrackedModifierKeys();
-                ResetEnableKeySuppressionState();
+                EndActivation();
                 SaveSettings();
                 RefreshMenuAndTrayUi(rebuildPopup: true);
                 UpdateShortcutValidationRows();
@@ -1057,8 +1056,7 @@ internal sealed partial class TrayContext
             value =>
             {
                 _suppressShortcutKeystrokes = value;
-                ResetEnableKeySuppressionState();
-                _suppressedShortcutKeyUps.Clear();
+                // Existing held keys retain their original release ownership.
                 SaveSettings();
             },
             rightColumnWidth: 96,
@@ -1958,6 +1956,15 @@ internal sealed partial class TrayContext
             return new ShortcutValidation(ShortcutValidationLevel.Error, L("Settings.ShortcutErrorConflictWith", conflictNames));
         }
 
+        Keys activation = role == ShortcutKeyRole.Enable ? key : _enableKey;
+        bool Conflicts(Func<Keys, bool> predicate) => role == ShortcutKeyRole.Enable
+            ? predicate(_invertKey) || predicate(_followCursorKey)
+            : predicate(key);
+        if (Conflicts(action => IsReservedShortcut(activation, action)))
+            return new ShortcutValidation(ShortcutValidationLevel.Error, L("Settings.ShortcutErrorReserved"));
+        if (ShortcutKeyConflictId(activation) == Keys.ControlKey && Conflicts(action => action == Keys.F))
+            return new ShortcutValidation(ShortcutValidationLevel.Warning, L("Settings.ShortcutWarningSearch"));
+
         if (role == ShortcutKeyRole.Enable && IsNotRecommendedEnableKey(key))
         {
             return new ShortcutValidation(ShortcutValidationLevel.Warning, L("Settings.ShortcutWarningEnableKey", KeyLabel(key)));
@@ -2001,6 +2008,16 @@ internal sealed partial class TrayContext
         _ => key
     };
 
+    internal static bool IsReservedShortcut(Keys activation, Keys action) =>
+        (ShortcutKeyConflictId(activation), ShortcutKeyConflictId(action)) switch
+        {
+            (Keys.Menu, Keys.F4 or Keys.Tab or Keys.Space or Keys.Escape) => true,
+            (Keys.ControlKey, Keys.Escape or Keys.ShiftKey) => true,
+            (Keys.ShiftKey, Keys.ControlKey) => true,
+            (Keys.LWin, Keys.L) => true,
+            _ => false
+        };
+
     private string GetShortcutRoleLabel(ShortcutKeyRole role) => role switch
     {
         ShortcutKeyRole.Invert => L("Settings.InvertActivationKey"),
@@ -2012,7 +2029,7 @@ internal sealed partial class TrayContext
     internal static bool IsSupportedShortcutKey(Keys key) =>
         key is Keys.XButton1 or Keys.XButton2 or (Keys)FnVirtualKey ||
         (int)key > (int)Keys.XButton2 && (int)key <= 0xFF && Enum.IsDefined(key) &&
-        key is not (Keys.ProcessKey or Keys.Packet or Keys.Z or Keys.Oemplus or Keys.OemMinus or Keys.Add or Keys.Subtract);
+        key is not (Keys.ProcessKey or Keys.Packet or Keys.Escape or Keys.Z or Keys.Oemplus or Keys.OemMinus or Keys.Add or Keys.Subtract);
 
     private static bool IsNotRecommendedEnableKey(Keys key)
     {

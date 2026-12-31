@@ -107,10 +107,12 @@ internal static class InputReleaseChecks
                     Check(Send(Keys.LControlKey, keyUp: false) == (IntPtr)1,
                         "the initial enable down is withheld for replay; strict=" + strict);
                     IntPtr currentDown = Send(Keys.B, keyUp: false);
-                    Check((currentDown == (IntPtr)1) == (sent == 2) &&
+                    Check((currentDown == (IntPtr)1) == (sent != 1) &&
                         Get<bool>("_replayedEnableKeyDown") == (sent > 0),
                         "chord replay tracks exactly the inserted prefix: " + sent + "/2; strict=" + strict);
-                    Send(Keys.B, keyUp: true);
+                    Check((sent == 0 ? deliveredKeys.Count == 0 : deliveredKeys.SetEquals([(int)Keys.LControlKey, (int)Keys.B])) &&
+                        (Send(Keys.B, keyUp: true) == (IntPtr)1) == (sent == 0),
+                        "failed Ctrl+B replay never delivers an unmodified B: " + sent + "/2; strict=" + strict);
                     Send(Keys.LControlKey, keyUp: true);
                     Check(deliveredKeys.Count == 0 && !Get<bool>("_enableKeyPressed"),
                         "partial chord replay leaves no delivered key held: " + sent + "/2; strict=" + strict);
@@ -133,13 +135,118 @@ internal static class InputReleaseChecks
                 Send(Keys.LControlKey, keyUp: true);
                 Send(Keys.RControlKey, keyUp: true);
             }
+            CheckOwnership();
             Check(replayCalls > 0 && replayResults.Count == 0 && deliveredKeys.Count == 0,
                 "all simulated replay outcomes were consumed without native input or stuck keys");
             CheckSideButtons();
+            CheckDetach();
         }
         finally
         {
             Marshal.FreeHGlobal(dataPointer);
+        }
+
+        void CheckOwnership()
+        {
+            object? Call(string name, params object?[] values) => type.GetMethod(name, Instance)!.Invoke(context, values);
+            Set("_enableKey", Keys.Menu);
+            Set("_suppressShortcutKeystrokes", false);
+            Send(Keys.F, false);
+            Send(Keys.LMenu, false);
+            Check(Send(Keys.F, false) != (IntPtr)1 && Send(Keys.F, true) != (IntPtr)1,
+                "a key forwarded before activation stays forwarded through repeat and release");
+            Send(Keys.LMenu, true);
+
+            Set("_suppressShortcutKeystrokes", true);
+            foreach (var (activation, key, unrelated) in new[]
+            {
+                (Keys.Menu, Keys.LMenu, Keys.Tab),
+                (Keys.ControlKey, Keys.RControlKey, Keys.S)
+            })
+            {
+                Set("_enableKey", activation);
+                Send(key, false);
+                Send(Keys.F, false);
+                Send(Keys.F, true);
+                Check(Get<bool>("_enableKeyUsedByQuickZoom") && Send(unrelated, false) == (IntPtr)1 &&
+                    deliveredKeys.SetEquals([(int)key, (int)unrelated]),
+                    $"a QuickZoom action followed by {key}+{unrelated} retains the modifier");
+                Send(unrelated, true);
+                Send(key, true);
+            }
+            Check(!Get<bool>("_pendingFollowToggle"), "two rapid follow requests cancel before UI dispatch");
+            Application.DoEvents();
+
+            foreach (Keys activation in new[] { Keys.ControlKey, Keys.ShiftKey, Keys.F11 })
+            foreach (bool ctrlFirst in new[] { true, false })
+            {
+                Set("_enableKey", activation);
+                Send(ctrlFirst ? Keys.LControlKey : Keys.RShiftKey, false);
+                Send(ctrlFirst ? Keys.RShiftKey : Keys.LControlKey, false);
+                Send(Keys.F11, false);
+                Check(deliveredKeys.SetEquals([(int)Keys.LControlKey, (int)Keys.RShiftKey, (int)Keys.F11]),
+                    $"emergency chord bypasses priority for activation {activation}, Ctrl first={ctrlFirst}");
+                Send(Keys.F11, true);
+                Send(Keys.RShiftKey, true);
+                Send(Keys.LControlKey, true);
+            }
+            Set("_enableKey", Keys.ControlKey);
+            replayResults.Enqueue(0);
+            Send(Keys.LControlKey, false);
+            Send(Keys.RShiftKey, false);
+            Check(Send(Keys.F11, false) == (IntPtr)1 && deliveredKeys.Count == 0,
+                "blocked modifier injection does not leak an unmodified emergency F11");
+            Send(Keys.F11, true);
+            Send(Keys.RShiftKey, true);
+            Send(Keys.LControlKey, true);
+
+            Set("_enableKey", Keys.Menu);
+            Set("_followCursorKey", Keys.ShiftKey);
+            Send(Keys.LMenu, false);
+            Check(Send(Keys.RShiftKey, false) == (IntPtr)1 && Get<bool>("_pendingFollowToggle"),
+                "a generic Shift action recognizes a physical right Shift");
+            Set("_suppressShortcutKeystrokes", false);
+            Check(Send(Keys.LMenu, true) == (IntPtr)1 && Send(Keys.RShiftKey, true) == (IntPtr)1 &&
+                  !Get<bool>("_followCursorKeyPressed"), "a priority edit preserves already consumed key releases");
+            Call("ResetShortcutState");
+            Set("_followCursorKey", Keys.F);
+            Set("_enableKey", Keys.PrintScreen);
+            Send(Keys.PrintScreen, false);
+            Call("ReconcileActivation", Environment.TickCount64, (Func<int, bool>)(_ => false));
+            Check(!Get<bool>("_enableKeyPressed") && !(bool)Call("TryHandleZoomModeMouseChord", 0x201)! &&
+                !(bool)Call("TryHandleZoomModeMouseChord", 0x202)!, "lost activation release stops intercepting clicks");
+            Send(Keys.PrintScreen, true);
+            Set("_enableKey", Keys.Menu);
+            Set("_suppressShortcutKeystrokes", true);
+            Send(Keys.LMenu, false);
+            long late = Get<long>("_lastActivationUse") + 5100;
+            Call("ReconcileActivation", late, (Func<int, bool>)(vk => vk == (int)Keys.LMenu));
+            Check(Get<bool>("_enableKeyPressed"), "a verifiable physical hold stays active");
+            Call("ReconcileActivation", late, (Func<int, bool>)(_ => false));
+            Check(!Get<bool>("_enableKeyPressed") && Send(Keys.LMenu, true) == (IntPtr)1,
+                "a stale withheld activation expires without forwarding an orphan key up");
+        }
+
+        void CheckDetach()
+        {
+            int calls = 0;
+            Set("_removeInputHook", (Func<IntPtr, bool>)(handle =>
+            {
+                calls++;
+                if (handle == (IntPtr)1) return true;
+                Marshal.SetLastPInvokeError(calls == 2 ? 5 : 1404);
+                return false;
+            }));
+            Set("_hook", (IntPtr)1);
+            Set("_kbdHook", (IntPtr)2);
+            var pending = type.GetField("_pendingHookDetach", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var detach = type.GetMethod("TryDetachHooks", Instance)!;
+            Check(!(bool)detach.Invoke(context, null)! && ReferenceEquals(pending.GetValue(null), context) &&
+                Get<IntPtr>("_hook") == IntPtr.Zero && Get<IntPtr>("_kbdHook") == (IntPtr)2,
+                "failed detach retains the registration and callback owner");
+            Check((bool)detach.Invoke(context, null)! && pending.GetValue(null) == null &&
+                Get<IntPtr>("_kbdHook") == IntPtr.Zero && calls == 3,
+                "retry retires an already removed hook without repeating successful removals");
         }
 
         void CheckSideButtons()
@@ -147,7 +254,7 @@ internal static class InputReleaseChecks
             // Call the hook core directly. Disable the native magnifier and replace
             // SendInput so neither test actions nor replay reach the desktop.
             int starts = 0, stops = 0;
-            Set("_initializeMagnification", (Func<bool>)(() => { starts++; return false; }));
+            Set("_previewMagnification", (Action)(() => starts++));
             Set("_uninitializeMagnification", (Func<bool>)(() => { stops++; return true; }));
             Set("_smoothZoom", false);
             Set("_stepPercent", 30);
@@ -223,7 +330,7 @@ internal static class InputReleaseChecks
             Check(OrdinaryClicksPass() && Mouse(0x20C, 1) && clicks.Count == 0,
                 "stale side button releases without navigation or trapped clicks");
             Mouse(0x20B, 1);
-            Call("ClearHeldInput");
+            Call("ResetShortcutState");
             Check(!Get<bool>("_enableKeyPressed") && OrdinaryClicksPass(), "session changes release held activation");
 
             foreach (int id in new[] { 1, 2 })
@@ -301,11 +408,10 @@ internal static class InputReleaseChecks
             string ZoomMode() => Get<object>("_zoomMode").ToString()!;
             int beforeSwitch = starts;
             bool released = false;
-            Set("_initializeMagnification", (Func<bool>)(() =>
+            Set("_previewMagnification", (Action)(() =>
             {
                 // Native work may pump a key-up before it returns.
                 if (starts++ == beforeSwitch) released = Send(Keys.Z, true) == (IntPtr)1;
-                return false;
             }));
             Send(Keys.LMenu, false);
             Check(Send(Keys.Z, false) == (IntPtr)1 && Send(Keys.Z, false) == (IntPtr)1 &&
@@ -347,14 +453,18 @@ internal static class InputReleaseChecks
             Set("_followCursorKey", Keys.XButton2);
             Mode("KeyboardOnly");
             Send(Keys.LControlKey, false);
-            Check(!Mouse(0x20B, 2) && !Mouse(0x20C, 2) && Get<bool>("_followCursor"),
+            Check(!Mouse(0x20B, 2) && !Mouse(0x207, 0) && !Mouse(0x201, 0) && Get<bool>("_followCursor"),
                 "keyboard-only mode leaves side-button actions to the active app");
-            Send(Keys.LControlKey, true);
             Mode("Both");
-            Send(Keys.LControlKey, false);
-            Check(Mouse(0x20B, 2) && Mouse(0x20C, 2) && !Get<bool>("_followCursor"),
-                "keyboard activation plus a side button toggles following");
+            Check(!Mouse(0x20B, 2) && !Mouse(0x20C, 2) && !Mouse(0x207, 0) && !Mouse(0x208, 0) &&
+                !Mouse(0x201, 0) && !Mouse(0x202, 0), "already forwarded mouse presses stay forwarded after a mode change");
             Send(Keys.LControlKey, true);
+            Send(Keys.LControlKey, false);
+            Check(Mouse(0x20B, 2) && Mouse(0x20C, 2) && Get<bool>("_followCursor"),
+                "keyboard activation plus a side button leaves UI work pending");
+            Send(Keys.LControlKey, true);
+            Application.DoEvents();
+            Check(!Get<bool>("_followCursor"), "side action toggles following after hook return");
             Check(Rejected("Invert", Keys.RControlKey) && Rejected("Enable", Keys.Z) &&
                 Rejected("FollowCursor", Keys.Add) && Rejected("Invert", Keys.MButton),
                 "modifier aliases and built-in inputs cannot be double-bound");
@@ -379,6 +489,16 @@ internal static class InputReleaseChecks
                 saved.RootElement.GetProperty("InvertKey").GetInt32() == (int)Keys.I &&
                 saved.RootElement.GetProperty("FollowCursorKey").GetInt32() == (int)Keys.F,
                 "replaying setup preserves the side activation and repairs duplicate actions");
+            Set("_enableKey", Keys.Menu);
+            Check(Rejected("Invert", Keys.F4) && Rejected("FollowCursor", Keys.Tab) && Rejected("Enable", Keys.Escape),
+                "Alt+F4, Alt+Tab and capture cancellation cannot be assigned");
+            Set("_enableKey", Keys.ShiftKey);
+            Set("_followCursorKey", Keys.F4);
+            Check(Rejected("Enable", Keys.LMenu), "editing activation also validates existing action keys");
+            File.WriteAllText(path, """{"EnableKey":18,"InvertKey":115,"FollowCursorKey":9}""");
+            Call("LoadSettings");
+            Check(Get<Keys>("_invertKey") == Keys.I && Get<Keys>("_followCursorKey") == Keys.F,
+                "reserved saved Windows shortcuts recover to safe defaults");
         }
 
         IntPtr Send(Keys key, bool keyUp)

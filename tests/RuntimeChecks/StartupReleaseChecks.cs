@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Security.Principal;
+using System.Xml.Linq;
 
 internal static class StartupReleaseChecks
 {
@@ -25,9 +26,30 @@ internal static class StartupReleaseChecks
             Check(Marked("IsReady"), "initialization readiness can be observed with synchronization-only access");
         Check(!Marked("IsReady"), "shutdown removes readiness");
         Type program = assembly.GetType("QuickZoom.Program", true)!;
+        Check(program.GetMethod("TryTerminateOlderQuickZoom", Static) == null,
+            "a second launch cannot kill a running instance during setup or an update");
         foreach (string method in new[] { "RemoveLegacyRunEntries", "RemoveLegacyStartupFolderEntries",
                      "TryCleanupLegacyScheduledTasks", "DeleteScheduledTask" })
             Check(program.GetMethod(method, Static) == null, "startup does not remove user entries via " + method);
+
+        MethodInfo update = program.GetMethod("CommitStartupUpdate", Static)!;
+        foreach (int failedStep in new[] { 1, 2, 3, 0 })
+        {
+            int steps = 0, rollbacks = 0;
+            Func<bool> step = () => ++steps != failedStep;
+            Action rollback = () => rollbacks++;
+            bool success = (bool)update.Invoke(null, [step, step, step, rollback])!;
+            Check(success == (failedStep == 0) && steps == (failedStep == 0 ? 3 : failedStep) &&
+                rollbacks == (failedStep == 0 ? 0 : 1), "only a verified, committed task may replace the old target");
+        }
+        bool restored = false;
+        try
+        {
+            update.Invoke(null, [(Func<bool>)(() => true), (Func<bool>)(() => throw new IOException()),
+                (Func<bool>)(() => true), (Action)(() => restored = true)]);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is IOException) { }
+        Check(restored, "a readback exception rolls back an in-progress task update");
 
         MethodInfo completeYielding = program.GetMethod("CompleteStartupYielding", Static)!;
         FieldInfo retainedYielding = program.GetField("_startupYieldingMarker", Static)!;
@@ -68,6 +90,22 @@ internal static class StartupReleaseChecks
             "a ready replacement retains mutex ownership");
 
         Type service = assembly.GetType("QuickZoom.StartupTaskService", true)!;
+        MethodInfo residentPolicy = service.GetMethod("HasResidentPolicy", Static)!;
+        XDocument definition = (XDocument)program.GetMethod("CreateStartupTaskDefinition", Static)!
+            .Invoke(null, [Path.Combine(root, "QuickZoom.exe"), "TestUser"])!;
+        XNamespace ns = definition.Root!.Name.Namespace;
+        XElement settings = definition.Root.Element(ns + "Settings")!;
+        bool Accepted(XElement element) => (bool)residentPolicy.Invoke(null, [element])!;
+        Check(Accepted(settings), "the written startup-task settings permit continuous operation");
+        foreach (string field in new[] { "ExecutionTimeLimit", "DisallowStartIfOnBatteries", "StopIfGoingOnBatteries" })
+        {
+            XElement candidate = new(settings);
+            candidate.SetElementValue(ns + field, field == "ExecutionTimeLimit" ? "PT72H" : "true");
+            Check(!Accepted(candidate), "a finite lifetime or battery restriction requires repair");
+            candidate.Element(ns + field)!.Remove();
+            Check(!Accepted(candidate), "omitted lifetime and power settings must not inherit unsafe defaults");
+        }
+
         object cacheLock = service.GetField("CacheSync", Static)!.GetValue(null)!;
         MethodInfo label = service.GetMethod("GetCachedStatusLabel", Static)!;
         object english = Enum.ToObject(assembly.GetType("QuickZoom.UiLanguage", true)!, 0);
@@ -96,6 +134,54 @@ internal static class StartupReleaseChecks
         Check(infoType.GetProperty("Status")!.GetValue(foreignResult)!.ToString() == "Broken",
             "another user's logon task must not be reported as configured for this user");
 
+        Check((bool)service.GetMethod("IsOwnedByDifferentUser", Static)!.Invoke(null, [foreignResult])!,
+            "setup can tell the user why installation would conflict");
+        MethodInfo canReplace = program.GetMethod("CanReplaceTask", Static)!;
+        bool MayReplace(object task) => (bool)canReplace.Invoke(null, [task, identity.User.Value])!;
+        Check(!MayReplace(ownTask), "a same-user task with an unknown action cannot be overwritten");
+        MethodInfo parse = service.GetMethod("ParseTaskXml", Static)!;
+        MethodInfo create = program.GetMethod("CreateStartupTaskDefinition", Static)!;
+        string target = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "QuickZoom", "versions", Guid.NewGuid().ToString("N"), "QuickZoom.exe");
+        XDocument expected = (XDocument)create.Invoke(null, [target, identity.User.Value])!;
+        object ParseDefinition(XDocument document)
+        {
+            object info = parse.Invoke(null, [document.ToString(), target])!;
+            infoType.GetProperty("DefinitionXml", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(info, document.ToString());
+            return info;
+        }
+        Check(MayReplace(ParseDefinition(expected)), "a known task with a missing payload can be repaired");
+        XDocument custom = new(expected);
+        custom.Descendants(ns + "Description").Single().Value = "Custom logon command";
+        Check(!MayReplace(ParseDefinition(custom)), "a custom task using the same launch command is preserved");
+        custom = new(expected);
+        custom.Descendants(ns + "Arguments").Single().Value = "-setup";
+        Check(!MayReplace(ParseDefinition(custom)), "a customized task action is preserved");
+        foreach (object task in new[] { ownTask, foreignTask })
+        {
+            infoType.GetProperty("DefinitionXml", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(task, "<Task/>");
+            infoType.GetProperty("IsManagedDefinition", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(task, true);
+        }
+        Check(MayReplace(ownTask) && !MayReplace(foreignTask), "installation cannot take over another user's task");
+
+        // Install a pending query to test coalescing and invalidation without a live scheduler.
+        Type completionType = typeof(TaskCompletionSource<>).MakeGenericType(infoType);
+        object completion = Activator.CreateInstance(completionType)!;
+        FieldInfo query = service.GetField("_query", Static)!;
+        object pendingQuery = completionType.GetProperty("Task")!.GetValue(completion)!;
+        MethodInfo invalidate = service.GetMethod("InvalidateCache", Static)!;
+        invalidate.Invoke(null, null);
+        query.SetValue(null, pendingQuery);
+        MethodInfo getInfo = service.GetMethod("GetStatusInfoAsync", Static)!;
+        Task first = (Task)getInfo.Invoke(null, [true])!;
+        Task second = (Task)getInfo.Invoke(null, [true])!;
+        Check(ReferenceEquals(query.GetValue(null), pendingQuery) && !first.IsCompleted && !second.IsCompleted,
+            "overlapping forced refreshes reuse one in-flight status query");
+        invalidate.Invoke(null, null);
+        completionType.GetMethod("SetResult")!.Invoke(completion, [ownTask]);
+        Check(Task.WaitAll([first, second], 3000) && service.GetField("_cachedInfo", Static)!.GetValue(null) == null,
+            "an invalidated status query cannot publish stale readiness");
+
         string versionsRoot = Path.Combine(root, "startup-version-retention");
         DirectoryInfo previous = Directory.CreateDirectory(Path.Combine(versionsRoot, "previous-working"));
         DirectoryInfo failedOne = Directory.CreateDirectory(Path.Combine(versionsRoot, "failed-first-attempt"));
@@ -105,6 +191,8 @@ internal static class StartupReleaseChecks
         failedOne.LastWriteTimeUtc = DateTime.UtcNow.AddHours(-2);
         failedTwo.LastWriteTimeUtc = DateTime.UtcNow.AddHours(-1);
         Type installer = assembly.GetType("QuickZoom.InstalledAppService", true)!;
+        Check(!(bool)installer.GetMethod("IsStandalonePayload", Static)!.Invoke(null, [Environment.ProcessPath])!,
+            "a framework-dependent test apphost cannot be installed by copying its EXE");
         MethodInfo acquireInstall = installer.GetMethod("TryAcquireInstallTransaction", Static)!;
         string installMutexName = @"Local\QuickZoom.Installation.Test." + Guid.NewGuid().ToString("N");
         object?[] ownerArgs = [null, installMutexName, 50];
@@ -163,7 +251,7 @@ internal static class StartupReleaseChecks
         {
             if (!child.HasExited) child.Kill(entireProcessTree: true);
         }
-        Console.WriteLine("PASS: startup handoff signals, user ownership, version retention, and bounded helper waits.");
+        Console.WriteLine("PASS: startup handoff, ownership, scheduling policy, cache, rollback, retention and helper waits.");
     }
 
     private static void Check(bool condition, string message)

@@ -90,6 +90,8 @@ internal sealed partial class TrayContext
 
     private Keys? PromptForKey(ShortcutKeyRole role, string? title = null, string? description = null)
     {
+        bool ignoreEnter = GetAsyncKeyState((int)Keys.Enter) < 0;
+        bool ignoreSpace = GetAsyncKeyState((int)Keys.Space) < 0;
         title ??= L("Dialog.PromptKeyDefaultTitle");
         using var form = new Form
         {
@@ -111,7 +113,8 @@ internal sealed partial class TrayContext
         {
             AutoSize = true,
             MaximumSize = new Size(560, 0),
-            Text = description ?? L("Dialog.PromptKeyDefaultDescription")
+            Text = (description ?? L("Dialog.PromptKeyDefaultDescription")) +
+                Environment.NewLine + L("Dialog.PromptKeyCancelHint")
         };
 
         var status = new Label
@@ -163,11 +166,19 @@ internal sealed partial class TrayContext
         };
         form.KeyDown += (_, e) =>
         {
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            if (e.KeyCode == Keys.Escape)
+            {
+                pendingControlKey = false;
+                form.DialogResult = DialogResult.Cancel;
+                return;
+            }
+            if (e.KeyCode == Keys.Enter && ignoreEnter || e.KeyCode == Keys.Space && ignoreSpace)
+                return;
             if (e.KeyCode == Keys.ControlKey && !e.Alt)
             {
                 pendingControlKey = true;
-                e.Handled = true;
-                e.SuppressKeyPress = true;
                 return;
             }
 
@@ -175,11 +186,11 @@ internal sealed partial class TrayContext
                 ? (Keys)FnVirtualKey
                 : e.KeyCode == Keys.Menu && (e.Control || pendingControlKey) ? Keys.RMenu : e.KeyCode;
             FinishCapture(selected);
-            e.Handled = true;
-            e.SuppressKeyPress = true;
         };
         form.KeyUp += (_, e) =>
         {
+            if (e.KeyCode == Keys.Enter) ignoreEnter = false;
+            if (e.KeyCode == Keys.Space) ignoreSpace = false;
             if (pendingControlKey && e.KeyCode == Keys.ControlKey)
             {
                 FinishCapture(Keys.ControlKey);
@@ -203,7 +214,7 @@ internal sealed partial class TrayContext
             }));
             return true;
         };
-        try { return form.ShowDialog() == DialogResult.OK ? chosen : null; }
+        try { return form.ShowDialog(_settingsWindow) == DialogResult.OK ? chosen : null; }
         finally { _captureSideButton = null; }
     }
 }

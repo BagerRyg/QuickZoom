@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Security.Principal;
 using System.Threading;
+using System.Runtime.InteropServices;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace QuickZoom;
@@ -23,6 +25,9 @@ internal sealed class StartupTaskInfo
     public string? Arguments { get; init; }
     public string? UserId { get; init; }
     public string? Details { get; init; }
+    internal bool OtherUser { get; init; }
+    internal string? DefinitionXml { get; set; }
+    internal bool IsManagedDefinition { get; init; }
 }
 
 internal static class StartupTaskService
@@ -34,26 +39,56 @@ internal static class StartupTaskService
     private static readonly TimeSpan CacheDuration = TimeSpan.FromSeconds(5);
 
     internal const string ElevatedStartupTaskName = "QuickZoom Startup (Elevated)";
+    internal const string TaskDescription = "Launch QuickZoom at user logon with highest privileges.";
 
-    internal static StartupTaskStatus GetStatus() => GetStatusInfo().Status;
+    private static Task<StartupTaskInfo>? _query;
+    private static int _generation;
+    private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(4);
 
-    internal static StartupTaskInfo GetStatusInfo(bool forceRefresh = false)
+    internal static StartupTaskInfo GetStatusInfo(bool forceRefresh = false) =>
+        GetStatusInfoAsync(forceRefresh).GetAwaiter().GetResult();
+
+    internal static async Task<StartupTaskInfo> GetStatusInfoAsync(bool forceRefresh = false)
     {
+        Task<StartupTaskInfo> query;
+        int generation;
         lock (CacheSync)
         {
-            if (!forceRefresh &&
-                _cachedInfo != null &&
-                (DateTime.UtcNow - _cachedInfoAtUtc) < CacheDuration)
-            {
+            if (!forceRefresh && _cachedInfo != null && DateTime.UtcNow - _cachedInfoAtUtc < CacheDuration)
                 return _cachedInfo;
-            }
 
-            StartupTaskInfo info = ForCurrentUser(QueryStatusInfo(ElevatedStartupTaskName));
-            Volatile.Write(ref _cachedInfo, info);
-            _cachedInfoAtUtc = DateTime.UtcNow;
-            return info;
+            generation = _generation;
+            if (_query == null || _query.IsCompleted)
+                _query = Task.Run(() => ForCurrentUser(QueryStatusInfo()));
+            query = _query;
+        }
+
+        StartupTaskInfo info = await ReadWithinDeadlineAsync(query).ConfigureAwait(false);
+        lock (CacheSync)
+        {
+            if (generation == _generation && ReferenceEquals(query, _query))
+            {
+                Volatile.Write(ref _cachedInfo, info);
+                _cachedInfoAtUtc = DateTime.UtcNow;
+            }
+        }
+        return info;
+    }
+
+    private static async Task<StartupTaskInfo> ReadWithinDeadlineAsync(Task<StartupTaskInfo> query)
+    {
+        try { return await query.WaitAsync(QueryTimeout).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            ErrorLog.WriteThrottled("StartupTaskService.Timeout", ex);
+            return new StartupTaskInfo { Status = StartupTaskStatus.Unknown, Details = "Task Scheduler did not respond." };
         }
     }
+
+    // Install verification bypasses the display cache, including in the elevated
+    // helper where the interactive user may differ from the current identity.
+    internal static StartupTaskInfo ReadForInstall(string? expectedExePath = null) =>
+        ReadWithinDeadlineAsync(Task.Run(() => QueryStatusInfo(expectedExePath, includeDefinition: true))).GetAwaiter().GetResult();
 
     internal static bool IsReadyForCurrentBuild(out string? executePath)
     {
@@ -68,7 +103,7 @@ internal static class StartupTaskService
     {
         // A newly staged payload is verified before it becomes current. Do not
         // publish it merely to make task verification accept its path.
-        info = QueryStatusInfo(ElevatedStartupTaskName, expectedExePath);
+        info = ReadForInstall(expectedExePath);
         return info.Status == StartupTaskStatus.Ready &&
                !string.IsNullOrWhiteSpace(info.ExecutePath) &&
                PathsEqual(info.ExecutePath, expectedExePath) &&
@@ -76,55 +111,18 @@ internal static class StartupTaskService
                GetExecutableBuildNumber(info.ExecutePath) >= AppInfo.BuildNumber;
     }
 
-    internal static StartupTaskInfo QueryTask(string taskName)
-    {
-        return QueryStatusInfo(taskName);
-    }
-
     internal static void InvalidateCache()
     {
         lock (CacheSync)
         {
+            _generation++;
+            _query = null;
             Volatile.Write(ref _cachedInfo, null);
             _cachedInfoAtUtc = DateTime.MinValue;
         }
     }
 
-    internal static bool WaitUntilReady(string? expectedExePath = null, string? expectedUser = null, int timeoutMs = 10000, int pollMs = 500)
-    {
-        var stopwatch = Stopwatch.StartNew();
-        while (stopwatch.ElapsedMilliseconds <= timeoutMs)
-        {
-            // An elevated helper may run under a different administrator account;
-            // verify the explicitly requested interactive user in that case.
-            StartupTaskInfo info = string.IsNullOrWhiteSpace(expectedUser)
-                ? GetStatusInfo(forceRefresh: true)
-                : QueryStatusInfo(ElevatedStartupTaskName, expectedExePath);
-            bool ready = info.Status == StartupTaskStatus.Ready;
-            if (!string.IsNullOrWhiteSpace(expectedExePath))
-            {
-                ready = ready &&
-                    !string.IsNullOrWhiteSpace(info.ExecutePath) &&
-                    PathsEqual(info.ExecutePath, expectedExePath);
-            }
-
-            if (!string.IsNullOrWhiteSpace(expectedUser))
-            {
-                ready = ready && UserMatches(info.UserId, expectedUser);
-            }
-
-            if (ready)
-            {
-                return true;
-            }
-
-            Thread.Sleep(pollMs);
-        }
-
-        return false;
-    }
-
-    // A background schtasks query can hold CacheSync for several seconds.
+    // A cached tray-label read never blocks behind the scheduler.
     internal static string GetCachedStatusLabel(UiLanguage language) =>
         FormatStatusLabel(Volatile.Read(ref _cachedInfo)?.Status ?? StartupTaskStatus.Unknown, language);
 
@@ -139,71 +137,46 @@ internal static class StartupTaskService
         };
     }
 
-    private static StartupTaskInfo QueryStatusInfo(string taskName, string? expectedExePath = null)
+    private static StartupTaskInfo QueryStatusInfo(string? expectedExePath = null, bool includeDefinition = false)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
-            Arguments = "/Query /TN \"" + taskName + "\" /XML",
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
+        object? scheduler = null, folder = null, task = null;
         try
         {
-            using var process = Process.Start(startInfo);
-            if (process == null)
+            scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", throwOnError: true)!)!;
+            ((dynamic)scheduler).Connect();
+            folder = ((dynamic)scheduler).GetFolder(@"\");
+            try { task = ((dynamic)folder).GetTask(ElevatedStartupTaskName); }
+            catch (Exception ex) when (ex.HResult == unchecked((int)0x80070002)) // ERROR_FILE_NOT_FOUND
             {
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Unknown,
-                    Details = "Could not start schtasks.exe."
-                };
+                return new StartupTaskInfo { Status = StartupTaskStatus.Missing };
             }
 
-            if (!ProcessOutput.TryRead(process, 4000, out string output, out string error))
-            {
-                ErrorLog.Write("StartupTaskService", "Timed out while querying the scheduled startup task.");
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Unknown,
-                    Details = "The startup task query timed out."
-                };
-            }
-
-            if (process.ExitCode == 0)
-            {
-                return ParseTaskXml(output, expectedExePath);
-            }
-
-            string combined = (output + Environment.NewLine + error).Trim();
-            if (LooksLikeMissingTask(combined))
-            {
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Missing,
-                    Details = combined
-                };
-            }
-
-            ErrorLog.Write("StartupTaskService", "Unexpected startup task query failure: " + combined);
-            return new StartupTaskInfo
-            {
-                Status = StartupTaskStatus.Unknown,
-                Details = combined
-            };
+            string xml = ((dynamic)task).Xml;
+            StartupTaskInfo info = ParseTaskXml(xml, expectedExePath);
+            if (includeDefinition) info.DefinitionXml = xml;
+            return info;
         }
         catch (Exception ex)
         {
             ErrorLog.Write("StartupTaskService", ex);
-            return new StartupTaskInfo
-            {
-                Status = StartupTaskStatus.Unknown,
-                Details = ex.Message
-            };
+            return new StartupTaskInfo { Status = StartupTaskStatus.Unknown, Details = ex.Message };
         }
+        finally
+        {
+            if (task != null) Marshal.ReleaseComObject(task);
+            if (folder != null) Marshal.ReleaseComObject(folder);
+            if (scheduler != null) Marshal.ReleaseComObject(scheduler);
+        }
+    }
+
+    private static bool HasResidentPolicy(XElement? settings)
+    {
+        if (settings == null) return false;
+        XNamespace ns = settings.Name.Namespace;
+        string? duration = settings.Element(ns + "ExecutionTimeLimit")?.Value;
+        return duration != null && XmlConvert.ToTimeSpan(duration) == TimeSpan.Zero &&
+            (bool?)settings.Element(ns + "DisallowStartIfOnBatteries") == false &&
+            (bool?)settings.Element(ns + "StopIfGoingOnBatteries") == false;
     }
 
     private static StartupTaskInfo ParseTaskXml(string xml, string? expectedExePath)
@@ -222,79 +195,40 @@ internal static class StartupTaskService
             string? executePath = exec?.Element(ns + "Command")?.Value;
             string? arguments = exec?.Element(ns + "Arguments")?.Value;
             string? userId = principal?.Element(ns + "UserId")?.Value;
-            bool exactDefinition = root?.Name == ns + "Task" && actions?.Elements().Count() == 1 && exec != null &&
+            bool managed = root?.Name == ns + "Task" &&
+                root.Element(ns + "RegistrationInfo")?.Element(ns + "Description")?.Value == TaskDescription &&
+                actions?.Elements().Count() == 1 && exec != null &&
                 exec.Elements(ns + "Command").Count() == 1 && exec.Elements(ns + "Arguments").Count() == 1 &&
                 exec.Elements().Count() == 2 && principals?.Elements().Count() == 1 && principal != null &&
                 (string?)actions.Attribute("Context") == (string?)principal.Attribute("id") &&
                 principal.Element(ns + "RunLevel")?.Value == "HighestAvailable" &&
                 principal.Element(ns + "LogonType")?.Value == "InteractiveToken" &&
                 triggers?.Elements().Count() == 1 && trigger != null &&
-                IsEnabled(trigger.Element(ns + "Enabled")) &&
-                IsEnabled(root?.Element(ns + "Settings")?.Element(ns + "Enabled")) &&
+                arguments == ElevatedLaunchFlag && !string.IsNullOrWhiteSpace(executePath) &&
+                Path.IsPathFullyQualified(executePath) && InstalledAppService.IsManagedInstallPath(executePath) &&
+                string.Equals(Path.GetFileName(executePath), "QuickZoom.exe", StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(userId) && !string.IsNullOrWhiteSpace(trigger.Element(ns + "UserId")?.Value) &&
                 UserMatches(userId, trigger.Element(ns + "UserId")?.Value);
 
-            if (string.IsNullOrWhiteSpace(executePath))
-            {
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Broken,
-                    UserId = userId,
-                    Details = "The startup task has no executable configured."
-                };
-            }
+            XElement? settings = root?.Element(ns + "Settings");
+            bool enabled = IsEnabled(trigger?.Element(ns + "Enabled")) &&
+                IsEnabled(settings?.Element(ns + "Enabled"));
 
-            executePath = Environment.ExpandEnvironmentVariables(executePath);
-            if (!Path.IsPathRooted(executePath))
+            StartupTaskInfo Result(StartupTaskStatus status, string? details = null) => new()
             {
-                executePath = Path.GetFullPath(executePath);
-            }
-
-            if (!exactDefinition || !InstalledAppService.IsSecureInstallPath(executePath))
-            {
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Broken,
-                    ExecutePath = executePath,
-                    Arguments = arguments,
-                    UserId = userId,
-                    Details = "The startup task definition or installed executable is not trusted."
-                };
-            }
-
-            string? currentInstalledExePath = expectedExePath ?? InstalledAppService.GetCurrentInstalledExecutablePath();
-            if (!string.IsNullOrWhiteSpace(currentInstalledExePath) &&
-                !PathsEqual(executePath, currentInstalledExePath))
-            {
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Broken,
-                    ExecutePath = executePath,
-                    Arguments = arguments,
-                    UserId = userId,
-                    Details = "The startup task points to an older QuickZoom install instead of the current managed build."
-                };
-            }
-
-            if (!string.Equals(arguments, ElevatedLaunchFlag, StringComparison.Ordinal))
-            {
-                return new StartupTaskInfo
-                {
-                    Status = StartupTaskStatus.Broken,
-                    ExecutePath = executePath,
-                    Arguments = arguments,
-                    UserId = userId,
-                    Details = "The startup task does not launch QuickZoom with the expected elevated flag."
-                };
-            }
-
-            return new StartupTaskInfo
-            {
-                Status = StartupTaskStatus.Ready,
-                ExecutePath = executePath,
-                Arguments = arguments,
-                UserId = userId
+                Status = status, UserId = userId, ExecutePath = executePath, Arguments = arguments,
+                Details = details, IsManagedDefinition = managed
             };
+
+            if (!managed || !enabled || !InstalledAppService.IsSecureInstallPath(executePath!))
+                return Result(StartupTaskStatus.Broken, "The startup task definition or installed executable is not trusted.");
+            if (!HasResidentPolicy(settings))
+                return Result(StartupTaskStatus.Broken, "The task may stop during extended use or on battery.");
+            string? expected = expectedExePath ?? InstalledAppService.GetCurrentInstalledExecutablePath();
+            if (string.IsNullOrWhiteSpace(expected) || !PathsEqual(executePath!, expected) ||
+                GetExecutableBuildNumber(executePath!) < AppInfo.BuildNumber)
+                return Result(StartupTaskStatus.Broken, "The startup task needs to be updated.");
+            return Result(StartupTaskStatus.Ready);
         }
         catch (Exception ex)
         {
@@ -311,17 +245,7 @@ internal static class StartupTaskService
     // Explicitly disabled tasks or triggers must still fail verification.
     private static bool IsEnabled(XElement? enabledElement) => (bool?)enabledElement ?? true;
 
-    private static bool LooksLikeMissingTask(string combined)
-    {
-        return combined.IndexOf("cannot find", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("cannot find the file", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("cannot find the path", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("the system cannot find the path specified", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("kan ikke finde", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("den angivne fil blev ikke fundet", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("sti blev ikke fundet", StringComparison.OrdinalIgnoreCase) >= 0 ||
-               combined.IndexOf("opgaven findes ikke", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
+    internal static bool IsOwnedByDifferentUser(StartupTaskInfo info) => info.OtherUser;
 
     private static bool PathsEqual(string left, string right)
     {
@@ -331,14 +255,9 @@ internal static class StartupTaskService
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool UserMatches(string? taskUser, string? expectedUser)
+    internal static bool UserMatches(string? taskUser, string? expectedUser)
     {
-        if (string.IsNullOrWhiteSpace(expectedUser))
-        {
-            return true;
-        }
-
-        if (string.IsNullOrWhiteSpace(taskUser))
+        if (string.IsNullOrWhiteSpace(taskUser) || string.IsNullOrWhiteSpace(expectedUser))
         {
             return false;
         }
@@ -358,7 +277,7 @@ internal static class StartupTaskService
 
     private static StartupTaskInfo ForCurrentUser(StartupTaskInfo info)
     {
-        if (info.Status != StartupTaskStatus.Ready) return info;
+        if (string.IsNullOrWhiteSpace(info.UserId)) return info;
         try
         {
             using WindowsIdentity identity = WindowsIdentity.GetCurrent();
@@ -368,6 +287,7 @@ internal static class StartupTaskService
         return new StartupTaskInfo
         {
             Status = StartupTaskStatus.Broken,
+            OtherUser = true,
             ExecutePath = info.ExecutePath,
             Arguments = info.Arguments,
             UserId = info.UserId,
@@ -416,7 +336,7 @@ internal static class StartupTaskService
         }
     }
 
-    private static int GetExecutableBuildNumber(string exePath)
+    internal static int GetExecutableBuildNumber(string exePath)
     {
         try
         {

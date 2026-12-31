@@ -35,7 +35,7 @@ internal sealed partial class TrayContext
     {
         if (e.Mode == PowerModes.Suspend)
         {
-            RunOnUiThread("Power.ClearInput", ClearHeldInput);
+            RunOnUiThread("Power.Suspend", ResetShortcutState);
             ErrorLog.WriteAlways("Power.Suspend", "System suspend notification received.");
             return;
         }
@@ -49,33 +49,17 @@ internal sealed partial class TrayContext
 
     private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
-        if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect or
-            SessionSwitchReason.RemoteDisconnect)
-            RunOnUiThread("Session.ClearInput", ClearHeldInput);
-        if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.SessionLogon or
-            SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+        if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.RemoteDisconnect or
+            SessionSwitchReason.ConsoleDisconnect)
+        {
+            RunOnUiThread("Session." + e.Reason, ResetShortcutState);
+        }
+        else if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.SessionLogon or
+            SessionSwitchReason.RemoteConnect or SessionSwitchReason.ConsoleConnect)
         {
             ErrorLog.WriteAlways("Session." + e.Reason, "Session switch notification received.");
             RecoverAfterResume("Session." + e.Reason);
         }
-    }
-
-    private void ClearHeldInput()
-    {
-        ResetTrackedModifierKeys();
-        ResetEnableKeySuppressionState();
-        _expiredActivationUps.Clear();
-        _activationTimer?.Stop();
-        _invertKeyPressed = false;
-        _followCursorKeyPressed = false;
-        _zoomModeCycleKeyPressed = false;
-        _leftMouseButtonPressed = false;
-        _rightMouseButtonPressed = false;
-        _zoomModeMouseChordTriggered = false;
-        _suppressLeftMouseButtonUp = false;
-        _suppressRightMouseButtonUp = false;
-        _suppressedShortcutKeyUps.Clear();
-        _wheelDeltaRemainder = 0;
     }
 
     private void RecoverAfterResume(string source)
@@ -83,7 +67,7 @@ internal sealed partial class TrayContext
         RunOnUiThread(source, () =>
         {
             ResetActivityTracking();
-            ClearHeldInput();
+            ResetShortcutState();
             _animAnchorValid = false;
             _animTimer?.Stop();
             _monitorLayoutDirty = true;

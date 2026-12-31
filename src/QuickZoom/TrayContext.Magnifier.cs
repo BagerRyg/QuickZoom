@@ -25,6 +25,13 @@ internal sealed partial class TrayContext
     private static extern bool MagSetFullscreenTransform(float magLevel, int xOffset, int yOffset);
 
     [DllImport("Magnification.dll", ExactSpelling = true)]
+    private static extern bool MagSetInputTransform(bool enabled, in RECT source, in RECT destination);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token,
+        int informationClass, out int value, int length, out int returned);
+
+    [DllImport("Magnification.dll", ExactSpelling = true)]
     private static extern bool MagSetFullscreenColorEffect([In] ref MAGCOLOREFFECT pEffect);
 
     [DllImport("Magnification.dll", ExactSpelling = true)]
@@ -238,11 +245,118 @@ internal sealed partial class TrayContext
         public WindowTransformSetter SetTransform = MagSetWindowTransform;
         public Func<IntPtr, RECT, bool> SetSource = MagSetWindowSource;
         public Func<IntPtr, int, int, IntPtr[], bool> SetFilterList = MagSetWindowFilterList;
+        public Func<IntPtr, int, int, int, int, bool, bool> Move = MoveWindow;
         public Func<IntPtr, bool> Destroy = DestroyWindow;
     }
 
     private Func<bool> _initializeMagnification = MagInitialize;
     private Func<bool> _uninitializeMagnification = MagUninitialize;
+    private Func<float, int, int, bool> _setFullscreenTransform = MagSetFullscreenTransform;
+    private Func<bool, bool> _setFullscreenColorEffect = invert =>
+    {
+        var effect = invert ? InvertColorEffect : IdentityColorEffect;
+        return MagSetFullscreenColorEffect(ref effect);
+    };
+    private bool _magnifierResetPending;
+    private bool _inputTransformApplied;
+    private bool? _hasUiAccess;
+    private bool _mouseOnlyConfirmed;
+    private bool _confirmingInput;
+    private Func<bool, RECT, RECT, bool> _setInputTransform =
+        static (enabled, source, destination) => MagSetInputTransform(enabled, source, destination);
+    private Action _previewMagnification = static () => { };
+
+    // This reads the existing token only. Running as administrator does not
+    // grant UIAccess, and the portable build cannot assume input redirection.
+    private static bool HasUiAccess()
+    {
+        const int TokenUIAccess = 26;
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent(
+            System.Security.Principal.TokenAccessLevels.Query);
+        return GetTokenInformation(identity.AccessToken, TokenUIAccess, out int value, sizeof(int), out _) && value != 0;
+    }
+
+    private bool ConfirmPointerOnlyZoom()
+    {
+        const int Digitizer = 94;
+        const int TouchOrPen = 0x0f;
+        if (_mouseOnlyConfirmed || (GetSystemMetrics(Digitizer) & TouchOrPen) == 0) return true;
+        if (_zoomMode == ZoomMode.Fullscreen && ShouldUseFullscreenBackend() && (_hasUiAccess ??= HasUiAccess()))
+            return true;
+        if (_confirmingInput) return false;
+        _confirmingInput = true;
+        try
+        {
+            ResetShortcutState();
+            _mouseOnlyConfirmed = MessageBox.Show(L("Error.PointerOnly"), L("Common.AppName"),
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            return _mouseOnlyConfirmed && !_runtimeStopped;
+        }
+        finally { _confirmingInput = false; }
+    }
+
+    private bool ResetInputTransform()
+    {
+        if (!_inputTransformApplied) return true;
+        if (!RetryMagnifierCleanup("Magnification.ResetInput", () => _setInputTransform(false, default, default)))
+            return false;
+        _inputTransformApplied = false;
+        return true;
+    }
+
+    private bool MapFullscreenInput(Rectangle desktop, float mag, int x, int y)
+    {
+        if (mag <= 1f) return ResetInputTransform();
+        if (!(_hasUiAccess ??= !_screenshotMode && HasUiAccess())) return true;
+        RECT destination = new() { left = desktop.Left, top = desktop.Top, right = desktop.Right, bottom = desktop.Bottom };
+        RECT source = new()
+        {
+            left = x + (int)Math.Floor(desktop.Left / (double)mag),
+            top = y + (int)Math.Floor(desktop.Top / (double)mag),
+            right = x + (int)Math.Ceiling(desktop.Right / (double)mag),
+            bottom = y + (int)Math.Ceiling(desktop.Bottom / (double)mag)
+        };
+        if (!_setInputTransform(true, source, destination)) return false;
+        _inputTransformApplied = true;
+        return true;
+    }
+
+    private static IntPtr CreateMagnifierChild(Form host, Rectangle bounds, bool showMagnifiedCursor)
+    {
+        host.Bounds = bounds;
+        if (!SetLayeredWindowAttributes(host.Handle, 0, 255, LWA_ALPHA))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to make the magnifier transparent.");
+
+        int style = WS_CHILD | WS_VISIBLE | WS_DISABLED;
+        if (showMagnifiedCursor) style |= MS_SHOWMAGNIFIEDCURSOR;
+        IntPtr child = CreateWindowEx(WS_EX_TRANSPARENT, "Magnifier", null, style, 0, 0,
+            bounds.Width, bounds.Height, host.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (child == IntPtr.Zero)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to create magnifier child window.");
+        return child;
+    }
+
+    private static void ResizeMagnifier(MagnifierWindowApi native, IntPtr child, Size size)
+    {
+        if (!native.Move(child, 0, 0, size.Width, size.Height, true))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to resize magnifier child window.");
+    }
+
+    private static void DisposeMagnifierHost(Form host, ref IntPtr child, MagnifierWindowApi native)
+    {
+        try
+        {
+            host.Hide();
+            if (child != IntPtr.Zero && !native.Destroy(child))
+                ErrorLog.WriteThrottled("Magnification.DestroyWindow", new Win32Exception(Marshal.GetLastWin32Error()));
+        }
+        finally
+        {
+            // Destroying the parent also releases any remaining child HWND.
+            child = IntPtr.Zero;
+            host.Dispose();
+        }
+    }
 
     private sealed class MonitorMagnifierWindow : IDisposable
     {
@@ -260,53 +374,23 @@ internal sealed partial class TrayContext
         public MonitorMagnifierWindow(Rectangle bounds, bool showMagnifiedCursor)
         {
             _host = new MonitorMagnifierHostForm(bounds);
-            _host.Bounds = bounds;
-            _ = _host.Handle;
-            if (!SetLayeredWindowAttributes(_host.Handle, 0, 255, LWA_ALPHA))
+            try
             {
-                ErrorLog.WriteThrottled("Magnification.SetLayeredWindowAttributes", new Win32Exception(Marshal.GetLastWin32Error()));
+                _magnifierHandle = CreateMagnifierChild(_host, bounds, showMagnifiedCursor);
             }
-
-            int style = WS_CHILD | WS_VISIBLE | WS_DISABLED;
-            if (showMagnifiedCursor)
+            catch
             {
-                style |= MS_SHOWMAGNIFIEDCURSOR;
-            }
-
-            _magnifierHandle = CreateWindowEx(
-                WS_EX_TRANSPARENT,
-                "Magnifier",
-                null,
-                style,
-                0,
-                0,
-                bounds.Width,
-                bounds.Height,
-                _host.Handle,
-                IntPtr.Zero,
-                IntPtr.Zero,
-                IntPtr.Zero);
-
-            if (_magnifierHandle == IntPtr.Zero)
-            {
-                int error = Marshal.GetLastWin32Error();
-                _host.Close();
-                _host.Dispose();
-                throw new Win32Exception(error, "Failed to create magnifier child window.");
+                Dispose();
+                throw;
             }
         }
 
         public void UpdateBounds(Rectangle bounds)
         {
-            _host.Bounds = bounds;
             _hasLastFrame = false;
-            if (_magnifierHandle != IntPtr.Zero)
-            {
-                if (!MoveWindow(_magnifierHandle, 0, 0, bounds.Width, bounds.Height, true))
-                {
-                    ErrorLog.WriteThrottled("Magnification.MoveWindow", new Win32Exception(Marshal.GetLastWin32Error()));
-                }
-            }
+            if (_host.Bounds == bounds) return;
+            _host.Bounds = bounds;
+            ResizeMagnifier(_native, _magnifierHandle, bounds.Size);
         }
 
         public bool Apply(float magnification, RECT sourceRect, bool invertColors)
@@ -387,24 +471,14 @@ internal sealed partial class TrayContext
                     _host.Show();
                 }
             }
-            else if (_host.Visible)
+            else
             {
-                _host.Hide();
+                _hasLastFrame = false;
+                if (_host.Visible) _host.Hide();
             }
         }
 
-        public void Dispose()
-        {
-            _host.Hide();
-            if (_magnifierHandle != IntPtr.Zero)
-            {
-                _ = _native.Destroy(_magnifierHandle);
-                _magnifierHandle = IntPtr.Zero;
-            }
-
-            _host.Close();
-            _host.Dispose();
-        }
+        public void Dispose() => DisposeMagnifierHost(_host, ref _magnifierHandle, _native);
     }
 
     private sealed class OverlayMagnifierHostForm : Form
@@ -465,75 +539,44 @@ internal sealed partial class TrayContext
 
         public IntPtr HostHandle => _host.Handle;
         public IntPtr MagnifierHandle => _magnifierHandle;
+        public bool ShowMagnifiedCursor { get; }
 
         public OverlayMagnifierWindow(Rectangle bounds, bool showMagnifiedCursor, LensShape shape)
         {
+            ShowMagnifiedCursor = showMagnifiedCursor;
             _host = new OverlayMagnifierHostForm(bounds);
-            _ = _host.Handle;
-            if (!SetLayeredWindowAttributes(_host.Handle, 0, 255, LWA_ALPHA))
+            try
             {
-                ErrorLog.WriteThrottled("OverlayMagnification.SetLayeredWindowAttributes", new Win32Exception(Marshal.GetLastWin32Error()));
+                _magnifierHandle = CreateMagnifierChild(_host, bounds, showMagnifiedCursor);
+                ApplyShape(shape);
+                _lastBounds = bounds;
+                _lastSize = bounds.Size;
+                _lastShape = shape;
             }
-
-            int style = WS_CHILD | WS_VISIBLE | WS_DISABLED;
-            if (showMagnifiedCursor)
+            catch
             {
-                style |= MS_SHOWMAGNIFIEDCURSOR;
+                Dispose();
+                throw;
             }
-
-            _magnifierHandle = CreateWindowEx(
-                WS_EX_TRANSPARENT,
-                "Magnifier",
-                null,
-                style,
-                0,
-                0,
-                bounds.Width,
-                bounds.Height,
-                _host.Handle,
-                IntPtr.Zero,
-                IntPtr.Zero,
-                IntPtr.Zero);
-
-            if (_magnifierHandle == IntPtr.Zero)
-            {
-                int error = Marshal.GetLastWin32Error();
-                _host.Close();
-                _host.Dispose();
-                throw new Win32Exception(error, "Failed to create overlay magnifier child window.");
-            }
-
-            _lastBounds = bounds;
-            _lastSize = bounds.Size;
-            _lastShape = shape;
-            ApplyShape(shape);
         }
 
         public void UpdateBounds(Rectangle bounds, LensShape shape)
         {
             bool sizeChanged = _lastSize != bounds.Size;
             bool shapeChanged = _lastShape != shape;
-            if (_lastBounds == bounds && !sizeChanged && !shapeChanged)
-            {
-                return;
-            }
+            if (_lastBounds == bounds && !shapeChanged) return;
 
             _host.Bounds = bounds;
-            _lastBounds = bounds;
+            if (sizeChanged) ResizeMagnifier(_native, _magnifierHandle, bounds.Size);
             if (sizeChanged || shapeChanged)
             {
-                _lastSize = bounds.Size;
-                _lastShape = shape;
                 ApplyShape(shape);
                 _hasLastFrame = false;
             }
 
-            if (sizeChanged &&
-                _magnifierHandle != IntPtr.Zero &&
-                !MoveWindow(_magnifierHandle, 0, 0, bounds.Width, bounds.Height, true))
-            {
-                ErrorLog.WriteThrottled("OverlayMagnification.MoveWindow", new Win32Exception(Marshal.GetLastWin32Error()));
-            }
+            _lastBounds = bounds;
+            _lastSize = bounds.Size;
+            _lastShape = shape;
         }
 
         public bool Apply(float magnification, RECT sourceRect, MAGCOLOREFFECT colorEffect)
@@ -645,20 +688,7 @@ internal sealed partial class TrayContext
             _host.Region = new Region(path);
         }
 
-        public void Dispose()
-        {
-            _host.Hide();
-            _host.Region?.Dispose();
-            _host.Region = null;
-            if (_magnifierHandle != IntPtr.Zero)
-            {
-                _ = _native.Destroy(_magnifierHandle);
-                _magnifierHandle = IntPtr.Zero;
-            }
-
-            _host.Close();
-            _host.Dispose();
-        }
+        public void Dispose() => DisposeMagnifierHost(_host, ref _magnifierHandle, _native);
     }
 
     private static bool RectEquals(RECT a, RECT b)
@@ -703,12 +733,7 @@ internal sealed partial class TrayContext
     {
         if (_useFullscreenBackend || !_magActive)
         {
-            if (_suspendPerMonitorTrackingForShellUi)
-            {
-                _suspendPerMonitorTrackingForShellUi = false;
-                SetPerMonitorWindowsVisible(!IsPerMonitorTrackingSuspended);
-            }
-
+            _suspendPerMonitorTrackingForShellUi = false;
             return;
         }
 
@@ -727,7 +752,8 @@ internal sealed partial class TrayContext
         }
 
         _suspendPerMonitorTrackingForShellUi = shouldSuspend;
-        SetPerMonitorWindowsVisible(!IsPerMonitorTrackingSuspended);
+        if (shouldSuspend) SetPerMonitorWindowsVisible(false);
+        UpdateFollowTimerState();
     }
 
     private static bool IsShellPopupForeground()
@@ -752,111 +778,129 @@ internal sealed partial class TrayContext
             string.Equals(cls, "Xaml_WindowedPopupClass", StringComparison.Ordinal);
     }
 
+    // Keep ownership until both system effects are neutral and teardown succeeds.
+    private static bool RetryMagnifierCleanup(string operation, Func<bool> cleanup)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                if (cleanup()) return true;
+            }
+            catch (Exception ex)
+            {
+                ErrorLog.WriteThrottled(operation, ex);
+            }
+        }
+
+        ErrorLog.WriteThrottled(operation, "Native cleanup failed.");
+        return false;
+    }
+
+    private bool TryResetFullscreen()
+    {
+        bool input = ResetInputTransform();
+        if (!_useFullscreenBackend) return input;
+        bool geometry = RetryMagnifierCleanup("Magnification.ResetTransform", () => _setFullscreenTransform(1f, 0, 0));
+        bool color = RetryMagnifierCleanup("Magnification.ResetColor", () => _setFullscreenColorEffect(false));
+        ResetFullscreenFrameCache();
+        if (!input || !geometry || !color) return false;
+        _useFullscreenBackend = false;
+        return true;
+    }
+
+    private void ReleaseMagnification()
+    {
+        _focusTracking?.Clear();
+        RunGuarded("Shutdown.Overlay", DestroyOverlayWindow);
+        RunGuarded("Shutdown.Monitors", DestroyMonitorWindows);
+        _monitorLayoutDirty = true;
+        _suspendPerMonitorTrackingForShellUi = false;
+        _lockedScreen = null;
+        if (!_magActive) return;
+
+        _magnifierResetPending = !TryResetFullscreen() ||
+            !RetryMagnifierCleanup("Magnification.Uninitialize", _uninitializeMagnification);
+        if (_magnifierResetPending)
+        {
+            NotifyMagnifierInitializationFailure();
+            return;
+        }
+
+        _magActive = false;
+        ResetFullscreenFrameCache();
+    }
+
     private void EnsureMag(bool active)
     {
-        if (active && _runtimeStopped) return;
-        if (active && !_magActive)
+        if (!active)
         {
-            _magActive = _initializeMagnification();
+            ReleaseMagnification();
+            return;
+        }
+        if (_runtimeStopped) return;
+
+        try
+        {
+            if (_magnifierResetPending)
+            {
+                ReleaseMagnification();
+                if (_magnifierResetPending)
+                {
+                    ClearMagnificationRequest();
+                    return;
+                }
+            }
+
             if (!_magActive)
             {
-                if (!_magInitializationFailureLogged)
+                _magActive = _initializeMagnification();
+                if (!_magActive)
                 {
+                    if (!_magInitializationFailureLogged)
+                        ErrorLog.Write("Magnification", "MagInitialize failed.");
                     _magInitializationFailureLogged = true;
-                    ErrorLog.Write("Magnification", "MagInitialize failed. Magnification is not available in the current session.");
+                    HandleMagnifierFailure();
+                    return;
                 }
 
+                _magInitializationFailureLogged = false;
+                ResetFullscreenFrameCache();
+                _monitorLayoutDirty = true;
+            }
+
+            bool fullscreen = _zoomMode == ZoomMode.Fullscreen && ShouldUseFullscreenBackend();
+            if (!fullscreen && !TryResetFullscreen())
+            {
+                HandleMagnifierFailure();
                 return;
             }
 
-            _magInitializationFailureLogged = false;
-            ResetFullscreenFrameCache();
-            _monitorLayoutDirty = true;
-            if (!_autoSwitchMonitor && GetCursorPos(out var ptLock))
+            if (_zoomMode == ZoomMode.Fullscreen) DestroyOverlayWindow();
+            if (fullscreen || _zoomMode != ZoomMode.Fullscreen)
             {
-                _lockedScreen = Screen.FromPoint(new Point(ptLock.X, ptLock.Y));
+                if (_monitorWindows.Count > 0) DestroyMonitorWindows();
+                _suspendPerMonitorTrackingForShellUi = false;
             }
-        }
-
-        if (active)
-        {
-            if (_zoomMode != ZoomMode.Fullscreen)
+            if (_useFullscreenBackend != fullscreen)
             {
-                DestroyMonitorWindows();
-                if (_useFullscreenBackend)
-                {
-                    _ = MagSetFullscreenTransform(1.0f, 0, 0);
-                    var identity = IdentityColorEffect;
-                    _ = MagSetFullscreenColorEffect(ref identity);
-                }
-
-                _useFullscreenBackend = false;
-                ResetFullscreenFrameCache();
-                return;
-            }
-
-            DestroyOverlayWindow();
-            bool shouldUseFullscreen = ShouldUseFullscreenBackend();
-            if (shouldUseFullscreen != _useFullscreenBackend)
-            {
-                if (shouldUseFullscreen)
-                {
-                    DestroyMonitorWindows();
-                }
-                else
-                {
-                    _ = MagSetFullscreenTransform(1.0f, 0, 0);
-                    var identity = IdentityColorEffect;
-                    _ = MagSetFullscreenColorEffect(ref identity);
-                    _monitorLayoutDirty = true;
-                }
-
-                _useFullscreenBackend = shouldUseFullscreen;
+                _useFullscreenBackend = fullscreen;
                 ResetFullscreenFrameCache();
             }
-
-            if (_useFullscreenBackend)
-            {
-                DestroyMonitorWindows();
-            }
-            else
-            {
-                var selectedScreens = GetSelectedScreens();
-                if (_monitorLayoutDirty || !MonitorWindowLayoutMatches(selectedScreens))
-                {
-                    SyncMonitorWindows(selectedScreens);
-                    _monitorLayoutDirty = false;
-                }
-            }
         }
-        else if (_magActive)
+        catch (Exception ex)
         {
-            bool wasFullscreenBackend = _useFullscreenBackend;
-            RunGuarded("Shutdown.Overlay", DestroyOverlayWindow);
-            RunGuarded("Shutdown.Monitors", DestroyMonitorWindows);
-            if (wasFullscreenBackend)
-            {
-                _ = MagSetFullscreenTransform(1.0f, 0, 0);
-                var identity = IdentityColorEffect;
-                _ = MagSetFullscreenColorEffect(ref identity);
-            }
-            if (!_uninitializeMagnification())
-            {
-                ErrorLog.WriteThrottled("Magnification.Uninitialize", "MagUninitialize failed.");
-            }
-            _magActive = false;
-            _useFullscreenBackend = false;
-            ResetFullscreenFrameCache();
-            _monitorLayoutDirty = true;
+            ErrorLog.WriteThrottled("Magnification.Initialize", ex);
+            HandleMagnifierFailure();
         }
     }
 
     private bool ShouldUseFullscreenBackend()
     {
-        int selectedCount = GetSelectedScreens().Count;
+        // Cursor-based selection is resolved after the current tracking sample.
         int allCount = GetOrderedScreens().Count;
-        // Use the native fullscreen API only when the selected area is the full desktop.
-        return selectedCount == allCount;
+        return allCount == 1 || _displaySelectionMode == DisplaySelectionMode.AllDisplays ||
+            !UseCursorMonitorSelection && GetSelectedScreens().Count == allCount;
     }
 
     private bool MonitorWindowLayoutMatches(List<Screen> selectedScreens)
@@ -877,32 +921,16 @@ internal sealed partial class TrayContext
         return true;
     }
 
-    private void SyncMonitorWindows(List<Screen>? selectedScreens = null)
+    private void SyncMonitorWindows(List<Screen> selectedScreens)
     {
-        if (!_magActive)
-        {
-            return;
-        }
-
-        selectedScreens ??= GetSelectedScreens();
         var selectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         foreach (Screen screen in selectedScreens)
         {
             selectedKeys.Add(screen.DeviceName);
             if (!_monitorWindows.TryGetValue(screen.DeviceName, out MonitorMagnifierWindow? window))
             {
-                try
-                {
-                    window = new MonitorMagnifierWindow(screen.Bounds, !_cursorEnhancementEnabled);
-                    _monitorWindows[screen.DeviceName] = window;
-                }
-                catch (Exception ex)
-                {
-                    ErrorLog.Write("SyncMonitorWindows", ex);
-                    HandleMagnifierFailure();
-                    return;
-                }
+                window = new MonitorMagnifierWindow(screen.Bounds, showMagnifiedCursor: true);
+                _monitorWindows[screen.DeviceName] = window;
             }
             else
             {
@@ -927,9 +955,8 @@ internal sealed partial class TrayContext
         }
 
         if (!ApplyMagnifierFilterLists())
-        {
-            HandleMagnifierFailure();
-        }
+            throw new InvalidOperationException("Failed to exclude magnifier windows.");
+        _monitorLayoutDirty = false;
     }
 
     private void DestroyMonitorWindows()
@@ -953,6 +980,7 @@ internal sealed partial class TrayContext
 
     private void RefreshMagnifierCursorRendering()
     {
+        if (!_magActive || _magnifierResetPending) return;
         if (_zoomMode != ZoomMode.Fullscreen)
         {
             DestroyOverlayWindow();
@@ -960,14 +988,13 @@ internal sealed partial class TrayContext
             return;
         }
 
-        if (!_magActive || _useFullscreenBackend || _monitorWindows.Count == 0)
+        if (_useFullscreenBackend || _monitorWindows.Count == 0)
         {
             return;
         }
 
         DestroyMonitorWindows();
         _monitorLayoutDirty = true;
-        SyncMonitorWindows();
         ApplyTransformCurrentPoint();
     }
 
@@ -996,18 +1023,31 @@ internal sealed partial class TrayContext
         return true;
     }
 
+    private void ClearMagnificationRequest()
+    {
+        _animTimer?.Stop();
+        _zoomPercent = _animStartPercent = _animTargetPercent = MinPercent;
+        _animAnchorValid = false;
+    }
+
     private void DisableMagAndReset()
     {
-        _zoomPercent = 100;
-        _animTargetPercent = 100;
-        _animAnchorValid = false;
+        ClearMagnificationRequest();
         EnsureMag(false);
         UpdateFollowTimerState();
     }
 
+    private void SettleZoomAnimation()
+    {
+        int target = _animTimer?.Enabled == true ? _animTargetPercent : _zoomPercent;
+        _animTimer?.Stop();
+        _animAnchorValid = false;
+        _zoomPercent = _animStartPercent = _animTargetPercent = Math.Clamp(target, MinPercent, _maxPercent);
+    }
+
     private void ClampZoom()
     {
-        _zoomPercent = Math.Max(MinPercent, Math.Min(_zoomPercent, _maxPercent));
+        SettleZoomAnimation();
         ApplyTransformCurrentPoint();
     }
 
@@ -1015,28 +1055,40 @@ internal sealed partial class TrayContext
 
     private void ApplyTransformCurrentPoint()
     {
-        if (_zoomMode != ZoomMode.Fullscreen && _zoomPercent <= 100 && !_invertColors)
+        if (_confirmingInput || _runtimeStopped) return;
+        bool needsVisualEffect = _invertColors || _zoomPercent > MinPercent;
+        if (_screenshotMode && needsVisualEffect)
         {
-            DisableMagAndReset();
+            _previewMagnification();
             return;
         }
 
-        bool needsVisualEffect = _invertColors || _zoomPercent > 100;
-        if (_autoDisableAt100 && !needsVisualEffect)
+        if (!needsVisualEffect)
         {
-            DisableMagAndReset();
-            return;
-        }
+            if (_autoDisableAt100 || _zoomMode != ZoomMode.Fullscreen || _magnifierResetPending || _screenshotMode)
+            {
+                DisableMagAndReset();
+                return;
+            }
 
-        EnsureMag(true);
-        if (!_magActive)
-        {
+            // Retaining the engine at 1x must not retain visible transformed frames.
+            SetPerMonitorWindowsVisible(false);
+            DestroyOverlayWindow();
+            if (!TryResetFullscreen()) HandleMagnifierFailure();
+            _suspendPerMonitorTrackingForShellUi = false;
+            _lockedScreen = null;
             UpdateFollowTimerState();
             return;
         }
 
-        POINT point = GetReferencePointForTransform();
-        ApplyTransformAtPoint(point, PercentToMag(_zoomPercent));
+        if (_zoomPercent > MinPercent && !ConfirmPointerOnlyZoom())
+        {
+            DisableMagAndReset();
+            return;
+        }
+        EnsureMag(true);
+        if (_magActive && !_magnifierResetPending && !_runtimeStopped)
+            ApplyTransformAtPoint(GetReferencePointForTransform(), PercentToMag(_zoomPercent));
         UpdateFollowTimerState();
     }
 
@@ -1072,11 +1124,24 @@ internal sealed partial class TrayContext
 
     private void ApplyTransformAtPoint(POINT pt, float mag)
     {
-        if (!_magActive)
+        if (!_magActive || _magnifierResetPending || _runtimeStopped)
         {
             return;
         }
 
+        try
+        {
+            RenderMagnifierFrame(pt, mag);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.WriteThrottled("Magnification.Frame", ex);
+            HandleMagnifierFailure();
+        }
+    }
+
+    private void RenderMagnifierFrame(POINT pt, float mag)
+    {
         long frameStartTicks = Stopwatch.GetTimestamp();
         pt = ResolveActivityTracking(pt);
 
@@ -1108,76 +1173,16 @@ internal sealed partial class TrayContext
         if (_monitorLayoutDirty || !MonitorWindowLayoutMatches(selectedScreens))
         {
             SyncMonitorWindows(selectedScreens);
-            _monitorLayoutDirty = false;
         }
 
-        Screen cursorScreen = Screen.FromPoint(new Point(pt.X, pt.Y));
-        Screen lockedScreen = _lockedScreen ?? cursorScreen;
-        if (!_autoSwitchMonitor)
-        {
-            _lockedScreen ??= lockedScreen;
-        }
-
+        Point point = new(pt.X, pt.Y);
+        Screen? active = ResolveActiveScreen(selectedScreens, point);
         foreach (Screen screen in selectedScreens)
         {
             if (!_monitorWindows.TryGetValue(screen.DeviceName, out MonitorMagnifierWindow? window))
-            {
                 continue;
-            }
 
-            Point anchorPoint;
-            if (selectedScreens.Count == 1)
-            {
-                if (UseCursorMonitorSelection ||
-                    string.Equals(screen.DeviceName, cursorScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
-                {
-                    anchorPoint = new Point(pt.X, pt.Y);
-                    _lastAnchorByMonitor[screen.DeviceName] = anchorPoint;
-                }
-                else if (!_lastAnchorByMonitor.TryGetValue(screen.DeviceName, out anchorPoint))
-                {
-                    anchorPoint = new Point(
-                        screen.Bounds.Left + (screen.Bounds.Width / 2),
-                        screen.Bounds.Top + (screen.Bounds.Height / 2));
-                }
-
-                _lastAnchorByMonitor[screen.DeviceName] = anchorPoint;
-            }
-            else if (_autoSwitchMonitor)
-            {
-                if (string.Equals(screen.DeviceName, cursorScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
-                {
-                    anchorPoint = new Point(pt.X, pt.Y);
-                    _lastAnchorByMonitor[screen.DeviceName] = anchorPoint;
-                }
-                else
-                {
-                    if (!_lastAnchorByMonitor.TryGetValue(screen.DeviceName, out anchorPoint))
-                    {
-                        anchorPoint = new Point(
-                            screen.Bounds.Left + (screen.Bounds.Width / 2),
-                            screen.Bounds.Top + (screen.Bounds.Height / 2));
-                    }
-                }
-            }
-            else
-            {
-                if (string.Equals(screen.DeviceName, lockedScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
-                {
-                    anchorPoint = new Point(pt.X, pt.Y);
-                    _lastAnchorByMonitor[screen.DeviceName] = anchorPoint;
-                }
-                else
-                {
-                    if (!_lastAnchorByMonitor.TryGetValue(screen.DeviceName, out anchorPoint))
-                    {
-                        anchorPoint = new Point(
-                            screen.Bounds.Left + (screen.Bounds.Width / 2),
-                            screen.Bounds.Top + (screen.Bounds.Height / 2));
-                    }
-                }
-            }
-
+            Point anchorPoint = ResolveScreenAnchor(screen, active, point);
             RECT sourceRect = BuildSourceRect(screen.Bounds, anchorPoint, mag);
             if (!window.Apply(mag, sourceRect, _invertColors))
             {
@@ -1222,13 +1227,21 @@ internal sealed partial class TrayContext
             ? BuildDockBounds(screen.Bounds, anchor)
             : BuildLensBounds(anchor, screen.Bounds);
 
-        RECT sourceRect = BuildOverlaySourceRect(screen.Bounds, anchor, bounds.Size, mag);
+        // A live pointer lens is click-through. Position the source so that the
+        // desktop pixel under the pointer also appears there in the lens, even
+        // where the viewport was clamped against an edge. A dock or frozen
+        // keyboard view is a preview and uses independent centered framing.
+        RECT sourceRect = _zoomMode == ZoomMode.Lens && !_tracking.KeyboardActive
+            ? BuildLensSourceRect(screen.Bounds, anchor, bounds, mag)
+            : BuildOverlaySourceRect(screen.Bounds, anchor, bounds.Size, mag);
         MAGCOLOREFFECT colorEffect = _invertColors ? InvertColorEffect : IdentityColorEffect;
         LensShape shape = _zoomMode == ZoomMode.Docked ? LensShape.Rectangle : _lensShape;
 
         try
         {
-            bool showMagnifiedCursor = false;
+            bool showMagnifiedCursor = _zoomMode == ZoomMode.Lens && (!_followCursor || _tracking.KeyboardActive);
+            if (_overlayWindow != null && _overlayWindow.ShowMagnifiedCursor != showMagnifiedCursor)
+                DestroyOverlayWindow();
             if (_overlayWindow == null)
             {
                 KeepTrayPopupOpenForOverlayActivation();
@@ -1261,6 +1274,8 @@ internal sealed partial class TrayContext
 
     private void HandleMagnifierFailure()
     {
+        _invertColors = false;
+        ClearPendingMagnifierUpdate();
         DisableMagAndReset();
         NotifyMagnifierInitializationFailure();
     }
@@ -1309,7 +1324,8 @@ internal sealed partial class TrayContext
     private Rectangle BuildLensBounds(Point anchor, Rectangle screenBounds)
     {
         PointF target = new(anchor.X, anchor.Y);
-        PointF center = _smoothedLensCenter.HasValue
+        PointF center = _tracking.KeyboardActive && _smoothedLensCenter.HasValue &&
+            AccessibilityPreferences.AnimationsEnabled
             ? new PointF(
                 (_smoothedLensCenter.Value.X * 0.68f) + (target.X * 0.32f),
                 (_smoothedLensCenter.Value.Y * 0.68f) + (target.Y * 0.32f))
@@ -1385,6 +1401,17 @@ internal sealed partial class TrayContext
         _ => DockPosition.Bottom
     };
 
+    private static RECT BuildLensSourceRect(Rectangle screen, Point pointer, Rectangle lens, float mag)
+    {
+        int width = Math.Clamp(1 + (int)Math.Floor((lens.Width - 1) / (double)mag), 1, screen.Width);
+        int height = Math.Clamp(1 + (int)Math.Floor((lens.Height - 1) / (double)mag), 1, screen.Height);
+        int left = pointer.X - (int)Math.Floor((pointer.X - lens.Left) / (double)mag);
+        int top = pointer.Y - (int)Math.Floor((pointer.Y - lens.Top) / (double)mag);
+        left = Math.Clamp(left, screen.Left, screen.Right - width);
+        top = Math.Clamp(top, screen.Top, screen.Bottom - height);
+        return new RECT { left = left, top = top, right = left + width, bottom = top + height };
+    }
+
     private static RECT BuildOverlaySourceRect(Rectangle sourceBounds, Point anchorPoint, Size viewportSize, float mag)
     {
         int viewW = Math.Max(1, (int)Math.Round(viewportSize.Width / mag));
@@ -1406,72 +1433,85 @@ internal sealed partial class TrayContext
         };
     }
 
+    private Screen? ResolveActiveScreen(List<Screen> screens, Point point)
+    {
+        Screen? current = null;
+        foreach (Screen screen in screens)
+        {
+            if (!_autoSwitchMonitor && string.Equals(screen.DeviceName, _lockedScreen?.DeviceName, StringComparison.OrdinalIgnoreCase))
+                return _lockedScreen = screen;
+            if (screen.Bounds.Contains(point)) current = screen;
+        }
+
+        if (_autoSwitchMonitor) return current;
+        return _lockedScreen = current ?? screens[0];
+    }
+
+    private Point ResolveScreenAnchor(Screen screen, Screen? active, Point point)
+    {
+        if (screen == active && screen.Bounds.Contains(point))
+        {
+            _lastAnchorByMonitor[screen.DeviceName] = point;
+            return point;
+        }
+        if (_lastAnchorByMonitor.TryGetValue(screen.DeviceName, out Point last) && screen.Bounds.Contains(last))
+            return last;
+        return new Point(screen.Bounds.Left + screen.Bounds.Width / 2, screen.Bounds.Top + screen.Bounds.Height / 2);
+    }
+
     private void ApplyFullscreenTransform(POINT pt, float mag, List<Screen> selectedScreens)
     {
-        Point anchorPoint = new(pt.X, pt.Y);
-        Rectangle bounds;
+        // A virtual-desktop midpoint can be in a gap. Use the actual destination
+        // display for centering, then express its source relative to the primary.
+        Point point = new(pt.X, pt.Y);
+        Screen? active = ResolveActiveScreen(selectedScreens, point);
+        Screen screen = active ?? selectedScreens[0];
+        Point anchor = ResolveScreenAnchor(screen, active, point);
+        Rectangle bounds = screen.Bounds;
+        RECT rect = BuildSourceRect(bounds, anchor, mag);
+        int xOffset = FullscreenOffset(rect.left, bounds.Left, bounds.Right, anchor.X, mag);
+        int yOffset = FullscreenOffset(rect.top, bounds.Top, bounds.Bottom, anchor.Y, mag);
 
-        if (selectedScreens.Count == 1)
+        if (_lastFullscreenInvertColors != _invertColors)
         {
-            Screen selected = selectedScreens[0];
-            bounds = selected.Bounds;
-
-            if (selected.Bounds.Contains(anchorPoint))
+            if (!_setFullscreenColorEffect(_invertColors))
             {
-                _lastAnchorByMonitor[selected.DeviceName] = anchorPoint;
+                ErrorLog.WriteThrottled("Magnification.FullscreenColorEffect", "MagSetFullscreenColorEffect failed.");
+                HandleMagnifierFailure();
+                return;
             }
-            else if (!_lastAnchorByMonitor.TryGetValue(selected.DeviceName, out anchorPoint))
-            {
-                anchorPoint = new Point(
-                    selected.Bounds.Left + (selected.Bounds.Width / 2),
-                    selected.Bounds.Top + (selected.Bounds.Height / 2));
-            }
-        }
-        else
-        {
-            // The virtual desktop's center can be in a monitor gap. Frame the
-            // caret on the display where the user is editing instead.
-            bounds = _tracking.CenterCaret ? Screen.FromPoint(anchorPoint).Bounds : SystemInformation.VirtualScreen;
-        }
-
-        RECT rect = BuildSourceRect(bounds, anchorPoint, mag);
-        int xOffset = rect.left;
-        int yOffset = rect.top;
-
-        if (selectedScreens.Count > 1)
-        {
-            // Fullscreen offsets are relative to the primary monitor.
-            xOffset -= (int)Math.Round(bounds.Left / mag);
-            yOffset -= (int)Math.Round(bounds.Top / mag);
-        }
-
-        MAGCOLOREFFECT colorEffect = _invertColors ? InvertColorEffect : IdentityColorEffect;
-        if (_lastFullscreenInvertColors != _invertColors && !MagSetFullscreenColorEffect(ref colorEffect))
-        {
-            ErrorLog.WriteThrottled("Magnification.FullscreenColorEffect", "MagSetFullscreenColorEffect failed.");
-        }
-        else
-        {
             _lastFullscreenInvertColors = _invertColors;
         }
 
-        bool transformChanged = Math.Abs(_lastFullscreenMagnification - mag) >= 0.0001f ||
-                                _lastFullscreenXOffset != xOffset ||
-                                _lastFullscreenYOffset != yOffset;
-        if (transformChanged && !MagSetFullscreenTransform(mag, xOffset, yOffset))
+        if (_lastFullscreenMagnification == mag && _lastFullscreenXOffset == xOffset &&
+            _lastFullscreenYOffset == yOffset) return;
+        if (!_setFullscreenTransform(mag, xOffset, yOffset) ||
+            !MapFullscreenInput(SystemInformation.VirtualScreen, mag, xOffset, yOffset))
         {
             ErrorLog.WriteThrottled("Magnification.FullscreenTransform", "MagSetFullscreenTransform failed.");
+            HandleMagnifierFailure();
+            return;
         }
-        else if (transformChanged)
-        {
-            _lastFullscreenMagnification = mag;
-            _lastFullscreenXOffset = xOffset;
-            _lastFullscreenYOffset = yOffset;
-        }
+        _lastFullscreenMagnification = mag;
+        _lastFullscreenXOffset = xOffset;
+        _lastFullscreenYOffset = yOffset;
+    }
+
+    private static int FullscreenOffset(int source, int first, int end, int anchor, float mag)
+    {
+        int offset = source - (int)Math.Round(first / (double)mag);
+        // Keep the projected point inside the physical display even when a
+        // negative origin or a fractional zoom introduces rounding at a seam.
+        int min = anchor - (int)Math.Floor((end - 1) / (double)mag);
+        int max = anchor - (int)Math.Ceiling(first / (double)mag);
+        return max >= min ? Math.Clamp(offset, min, max) : offset;
     }
 
     private RECT BuildSourceRect(Rectangle bounds, Point anchorPoint, float mag)
     {
+        if (!_centerCursor && !_tracking.KeyboardActive)
+            return TrackSourceRectangle(bounds, BuildLensSourceRect(bounds, anchorPoint, bounds, mag));
+
         int viewW = Math.Max(1, (int)Math.Round(bounds.Width / mag));
         int viewH = Math.Max(1, (int)Math.Round(bounds.Height / mag));
 

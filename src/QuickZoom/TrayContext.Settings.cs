@@ -65,6 +65,7 @@ internal sealed partial class TrayContext
 
     private static readonly JsonSerializerOptions SettingsJsonOptions = new() { WriteIndented = true };
     private sealed record SettingsWrite(Settings Value, long Revision);
+    private bool _settingsWriterRunning;
     private volatile bool _preserveUnreadableSettings;
 
     private void ApplySettingsModel(Settings s)
@@ -229,56 +230,56 @@ internal sealed partial class TrayContext
         }
     }
 
-    private void OnSettingsSaveTimerTick(object? sender, EventArgs e)
+    private void OnSettingsSaveTimerTick(object? sender, EventArgs e) => QueueSettingsSave();
+
+    private void QueueSettingsSave()
     {
         _settingsSaveTimer?.Stop();
-        SettingsWrite? snapshot;
         lock (_settingsSaveSync)
         {
-            snapshot = _pendingSettingsSave;
-        }
-
-        if (snapshot == null)
-        {
-            return;
-        }
-
-        _settingsSaveTask = Task.Run(() => WriteSettingsSnapshot(snapshot));
-    }
-
-    private void FlushSettingsSave()
-    {
-        if (_screenshotMode || _setupPracticeMode)
-        {
-            lock (_settingsSaveSync)
+            if (_screenshotMode || _setupPracticeMode)
             {
                 _pendingSettingsSave = null;
+                return;
             }
-            _settingsSaveTimer?.Stop();
-            return;
+            if (_settingsLoadFailed || _pendingSettingsSave == null || _settingsWriterRunning) return;
+            _settingsWriterRunning = true;
+            _settingsSaveTask = Task.Run(DrainSettingsWrites);
         }
+    }
 
-        _settingsSaveTimer?.Stop();
+    // At most one writer and one waiting snapshot. Never hold the UI's queue
+    // lock across file access. Leave a failed revision pending for an explicit retry.
+    private void DrainSettingsWrites()
+    {
+        while (true)
+        {
+            SettingsWrite? snapshot;
+            lock (_settingsSaveSync) snapshot = _pendingSettingsSave;
+            if (snapshot != null) WriteSettingsSnapshot(snapshot);
+            lock (_settingsSaveSync)
+            {
+                if (_pendingSettingsSave != null && snapshot != null &&
+                    _pendingSettingsSave.Revision > snapshot.Revision) continue;
+                _settingsWriterRunning = false;
+                return;
+            }
+        }
+    }
+
+    // Shutdown only, after releasing input and restoring the desktop. On a
+    // storage timeout the last committed preferences remain recoverable.
+    private void FlushSettingsSave()
+    {
+        QueueSettingsSave();
         try
         {
-            _settingsSaveTask?.Wait(1000);
+            if (_settingsSaveTask?.Wait(TimeSpan.FromSeconds(2)) == false)
+                ErrorLog.WriteThrottled("SaveSettings.FlushTimeout", "Settings are still pending.");
         }
-        catch (Exception ex)
+        catch (AggregateException ex)
         {
             ErrorLog.WriteThrottled("SaveSettings.FlushWait", ex);
-        }
-
-        // Keep in-flight snapshots pending until committed so shutdown can finish
-        // a slow worker even when the bounded wait above expires.
-        SettingsWrite? snapshot;
-        lock (_settingsSaveSync)
-        {
-            snapshot = _pendingSettingsSave;
-        }
-
-        if (snapshot != null)
-        {
-            WriteSettingsSnapshot(snapshot);
         }
     }
 
@@ -344,11 +345,12 @@ internal sealed partial class TrayContext
 
         static Keys Choose(Keys requested, Keys fallback, Keys first, Keys second = Keys.None)
         {
-            bool Available(Keys key) => ShortcutKeyConflictId(key) != ShortcutKeyConflictId(first) &&
+            bool Available(Keys key) => !IsReservedShortcut(first, key) &&
+                                        ShortcutKeyConflictId(key) != ShortcutKeyConflictId(first) &&
                                         ShortcutKeyConflictId(key) != ShortcutKeyConflictId(second);
             if (IsSupportedShortcutKey(requested) && Available(requested)) return requested;
             if (Available(fallback)) return fallback;
-            return Available(Keys.Menu) ? Keys.Menu : Keys.I;
+            return new[] { Keys.Menu, Keys.I, Keys.F, Keys.M, Keys.G }.First(Available);
         }
     }
 
@@ -436,7 +438,7 @@ internal sealed partial class TrayContext
         DisableMagAndReset();
         ApplyCursorEnhancementIfNeeded();
         SaveSettings();
-        FlushSettingsSave();
+        QueueSettingsSave();
         RefreshMenuAndTrayUi(rebuildPopup: true);
 
         if (_settingsWindow != null && !_settingsWindow.IsDisposed)

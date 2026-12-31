@@ -67,7 +67,7 @@ internal sealed partial class TrayContext
         _themeMode = mode;
         _ = AppThemeBootstrap.TryApplyNativeColorMode((int)mode);
         SaveSettings();
-        FlushSettingsSave();
+        QueueSettingsSave();
         ApplyThemePreference(force: true);
     }
 

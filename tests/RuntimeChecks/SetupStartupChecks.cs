@@ -10,13 +10,13 @@ internal static class SetupStartupChecks
 {
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
-    internal static void Run(Assembly assembly, string root)
+    internal static void Run(Assembly assembly, string root, bool capture = true)
     {
         Exception? failure = null;
         using var host = new Form { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000) };
         host.Shown += (_, _) => host.BeginInvoke((Action)(() =>
         {
-            try { RunOnUiThread(assembly, root); }
+            try { RunOnUiThread(assembly, root, capture); }
             catch (Exception ex) { failure = ex; }
             finally { host.Close(); }
         }));
@@ -24,7 +24,7 @@ internal static class SetupStartupChecks
         if (failure != null) throw failure;
     }
 
-    private static void RunOnUiThread(Assembly assembly, string root)
+    private static void RunOnUiThread(Assembly assembly, string root, bool capture)
     {
         Type setup = assembly.GetType("QuickZoom.FirstRunSetup", true)!;
         Type formType = setup.GetNestedType("FirstRunSetupForm", BindingFlags.NonPublic)!;
@@ -34,9 +34,9 @@ internal static class SetupStartupChecks
         var constructor = formType.GetConstructors(Instance).Single();
         Type callbackType = constructor.GetParameters().Last().ParameterType;
         string output = Path.Combine(root, "setup-startup");
-        Directory.CreateDirectory(output);
+        if (capture) Directory.CreateDirectory(output);
 
-        ValidateApprovalPresentation(formType, initial, output);
+        ValidateApprovalPresentation(formType, initial, output, capture);
 
         foreach (bool skip in new[] { false, true })
         {
@@ -82,7 +82,7 @@ internal static class SetupStartupChecks
             form.Close();
             Application.DoEvents();
             Check(launches == 1 && !form.IsDisposed, "repeated clicks and closing cannot interrupt or duplicate a pending startup");
-            Capture(form, Path.Combine(output, skip ? "skipped-waiting.png" : "waiting.png"));
+            if (capture) Capture(form, Path.Combine(output, skip ? "skipped-waiting.png" : "waiting.png"));
 
             if (!skip)
             {
@@ -92,7 +92,7 @@ internal static class SetupStartupChecks
                     "a startup timeout offers Retry without claiming completion");
                 Check(!Get<Control>("_backButton").Enabled && !Get<Control>("_skipButton").Visible,
                     "a pending replacement cannot be bypassed by starting another runtime");
-                Capture(form, Path.Combine(output, "retry.png"));
+                if (capture) Capture(form, Path.Combine(output, "retry.png"));
                 ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Call("Continue");
                 PumpUntil(() => launches == 2);
@@ -114,7 +114,10 @@ internal static class SetupStartupChecks
             PumpUntil(() => Get<Keys>("_completionActivationKey") == Keys.None && !Get<bool>("_completionRequiresKeyRelease"));
             Check(!Get<bool>("_accepted") && form.Visible,
                 "held " + activationKey + " cannot dismiss success and its queued key-up clears the guard");
-            Capture(form, Path.Combine(output, skip ? "skipped-ready.png" : "ready.png"));
+            if (capture) Capture(form, Path.Combine(output, skip ? "skipped-ready.png" : "ready.png"));
+            Call("ShowStep", 3, false);
+            Check(Get<int>("_step") == 6 && Get<object?>("_practiceContext") == null,
+                "completion is terminal even when practice is requested directly");
             int expectedLaunches = launches;
             _ = SendMessage(continueButton.Handle, 0x0100, new IntPtr((int)activationKey), new IntPtr(1));
             if (!form.IsDisposed)
@@ -161,7 +164,7 @@ internal static class SetupStartupChecks
         }
     }
 
-    private static void ValidateApprovalPresentation(Type formType, object initial, string output)
+    private static void ValidateApprovalPresentation(Type formType, object initial, string output, bool capture)
     {
         foreach (string view in new[] { "Standard", "Accessible" })
         foreach (float textScale in new[] { 1f, 2.25f })
@@ -246,7 +249,7 @@ internal static class SetupStartupChecks
                     "the shell launch belongs to the unchanged setup window and does not open a helper window");
                 return approval.Task;
             }));
-            Set("_waitForStartupHelper", (Func<Process, Task<int>>)(_ => { waits++; return helperExit.Task; }));
+            Set("_waitForStartupHelper", (Func<Process, CancellationToken, Task<int>>)((_, _) => { waits++; return helperExit.Task; }));
             Set("_verifyStartupService", (Func<Task<bool>>)(() => { verifies++; return verification.Task; }));
             Call("Continue");
             Check(launches == 1 && !Get<Control>("_continueButton").Enabled, "approval begins once with navigation disabled");
@@ -261,6 +264,11 @@ internal static class SetupStartupChecks
 
             approval = new TaskCompletionSource<Process?>(TaskCreationOptions.RunContinuationsAsynchronously);
             Call("Continue");
+            Call("MarkApprovalPending");
+            Check(Get<object>("_startupState").ToString() == "Pending" && Get<Control>("_skipButton").Visible,
+                "a stalled UAC request has an explicit pending state with a way out");
+            Call("Continue");
+            Check(launches == 2, "retry cannot duplicate an unanswered UAC request");
             approval.SetResult(Process.GetCurrentProcess());
             PumpUntil(() => waits == 1);
             ReturnFromApproval();
@@ -270,14 +278,13 @@ internal static class SetupStartupChecks
             Stable("accepted approval while helper is still running");
             Check(launches == 2 && Get<int>("_step") == 5 && !Get<bool>("_accepted"),
                 "repeated actions cannot dismiss setup or claim readiness during helper installation");
-            Capture(form, Path.Combine(output, $"installing-{view}-{textScale}.png"));
+            if (capture) Capture(form, Path.Combine(output, $"installing-{view}-{textScale}.png"));
 
-            helperExit.SetException(new TimeoutException("Simulated helper wait timeout"));
-            PumpUntil(() => Get<object>("_startupState").ToString() == "Failed");
+            Call("MarkApprovalPending");
+            Check(Get<object>("_startupState").ToString() == "Pending", "a delayed install remains pending");
             Stable("helper timeout");
-            helperExit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
             Call("Continue");
-            Check(launches == 2 && waits == 2, "retry observes the same pending helper instead of launching a duplicate");
+            Check(launches == 2 && waits == 1, "retry observes the same pending helper instead of launching a duplicate");
             helperExit.SetResult(0);
             PumpUntil(() => verifies == 1);
             Stable("verifying helper success");
@@ -317,7 +324,7 @@ internal static class SetupStartupChecks
                 "deferred display/DPI changes apply once after verification without hiding or recreating setup");
             Call("ValidateSetupViewport");
             Check(true, "the updated DPI viewport keeps all setup content and actions visible");
-            Capture(form, Path.Combine(output, $"ready-dpi-{view}-{textScale}.png"));
+            if (capture) Capture(form, Path.Combine(output, $"ready-dpi-{view}-{textScale}.png"));
 
             if (view == "Standard" && textScale == 1f)
             {

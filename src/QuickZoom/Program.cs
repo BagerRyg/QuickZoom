@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
 using System.Text;
-using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,6 +24,7 @@ internal static class Program
     // Keep older shortcuts compatible, but always open the current wizard.
     private const string StartupSetupFlag = "--install-startup-task";
     internal const string SetupStartupTaskInstallFlag = "--setup-install-startup-task";
+    internal const string VerifyStandaloneFlag = "--verify-standalone";
     private const string StartupReadyEventFlag = "--startup-ready-event";
     private const string StartupTaskUserFlag = "--startup-task-user";
     private const string CaptureUiScreenshotsFlag = "--capture-ui-screenshots";
@@ -76,6 +76,13 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is [VerifyStandaloneFlag])
+        {
+            // A staged launch must not enter setup, open preferences, register
+            // hooks, or contend with the owner that requested verification.
+            Environment.ExitCode = InstalledAppService.IsStandalonePayload(Environment.ProcessPath) ? 0 : 1;
+            return;
+        }
         try
         {
             LocalStorage.RequireLocalPath(AppContext.BaseDirectory);
@@ -99,48 +106,46 @@ internal static class Program
         AccessibilityPreferences.CaptureHighContrast = HasArg(args, "--capture-high-contrast") &&
             (shouldCaptureSetupSmoke || shouldCaptureUiScreenshots || shouldCaptureSettingsSmoke);
         bool shouldRunSetup = HasArg(args, SetupFlag) || HasArg(args, LongSetupFlag);
-        bool setupFlowWasShown = false;
 
         EnablePerMonitorDpiAwareness();
         try { Application.SetHighDpiMode(HighDpiMode.PerMonitorV2); } catch { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, e) => LogFatalException("UI thread", e.Exception);
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogFatalException("AppDomain", e.ExceptionObject as Exception);
-        bool internalStartupMode = shouldCaptureUiScreenshots ||
-            shouldCaptureSettingsSmoke ||
-            shouldCaptureSetupSmoke ||
-            shouldRunStartupSetup ||
-            shouldInstallSetupStartupTask ||
-            startupReadyEventName != null;
-        if (shouldRunSetup || (!internalStartupMode && FirstRunSetup.ShouldRunAutomatically()))
+        Application.ThreadException += (_, e) => TrayContext.HandleUiFailure(e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => TrayContext.HandleProcessFailure(e.ExceptionObject as Exception);
+        // Setup and live practice must own the same lease as the resident
+        // process before either can write preferences or install hooks.
+        bool isCapture = shouldCaptureUiScreenshots || shouldCaptureSettingsSmoke || shouldCaptureSetupSmoke;
+        if (!isCapture && !shouldInstallSetupStartupTask)
         {
-            setupFlowWasShown = true;
-            if (ShowSetupAndStartRuntime(exePath)) return;
+            if (!TryAcquireSingleInstanceMutex())
+            {
+                if (!isElevatedLaunch) StartupDialogs.ShowAlreadyRunning();
+                return;
+            }
+
+            try
+            {
+                bool autoSetup = !isElevatedLaunch && startupReadyEventName == null &&
+                    FirstRunSetup.ShouldRunAutomatically();
+                if (shouldRunSetup || shouldRunStartupSetup || autoSetup)
+                {
+                    ShowSetupAndStartRuntime(exePath);
+                    return;
+                }
+                RunResidentApplication(exePath, isElevatedLaunch, startupReadyEventName);
+            }
+            finally
+            {
+                _startupYieldingMarker?.Dispose();
+                _startupYieldingMarker = null;
+                ReleaseSingleInstanceMutex();
+            }
+            return;
         }
 
         _ = AppThemeBootstrap.TryApplyNativeColorMode(AppThemeBootstrap.ReadPersistedThemeMode());
-
-        if (!shouldCaptureUiScreenshots &&
-            !shouldCaptureSettingsSmoke &&
-            !shouldCaptureSetupSmoke &&
-            !shouldInstallSetupStartupTask &&
-            startupReadyEventName == null)
-        {
-            if (ReconcileOtherQuickZoomInstances(exePath) == InstanceStartupDecision.ExitCurrent)
-            {
-                return;
-            }
-
-            if (!TryAcquireSingleInstanceMutexWithRetry(exePath))
-            {
-                ShowLatestAlreadyRunningDialog();
-                return;
-            }
-        }
-
-        ErrorLog.WriteAlways("Startup", $"Launching {AppInfo.DisplayVersion} from {AppContext.BaseDirectory}");
 
         if (shouldCaptureUiScreenshots)
         {
@@ -183,61 +188,21 @@ internal static class Program
             return;
         }
 
-        bool isAdmin = IsRunningAsAdministrator();
+        Environment.ExitCode = InstallStartupTaskForSetup(startupTaskUser);
+    }
 
-        if (shouldInstallSetupStartupTask)
-        {
-            Environment.ExitCode = TryInstallStartupTaskForSetup(startupTaskUser) ? 0 : 1;
-            return;
-        }
-
+    private static void RunResidentApplication(string? exePath, bool isElevatedLaunch, string? startupReadyEventName)
+    {
+        _ = AppThemeBootstrap.TryApplyNativeColorMode(AppThemeBootstrap.ReadPersistedThemeMode());
         InitializeStartupMaintenance(exePath);
 
-        bool shouldOfferInstallOrUpdate = !isAdmin && !isElevatedLaunch && InstalledAppService.ShouldOfferInstallOrUpdate(exePath);
-        if (!shouldOfferInstallOrUpdate && ShouldYieldToNewerInstance(exePath))
+        if (!isElevatedLaunch && !IsRunningAsAdministrator() && !FirstRunSetup.StartupServiceWasSkipped())
         {
-            ShowLatestAlreadyRunningDialog();
-            ReleaseSingleInstanceMutex();
-            return;
-        }
-
-        if (!isAdmin &&
-            !isElevatedLaunch &&
-            setupFlowWasShown &&
-            StartupTaskService.GetStatus() == StartupTaskStatus.Ready &&
-            StartElevatedScheduledTaskAndVerify() != StartupTaskLaunchResult.Failed)
-        {
-            return;
-        }
-
-        bool suppressStartupSetup =
-            FirstRunSetup.StartupServiceWasSkipped() ||
-            setupFlowWasShown;
-        if ((shouldRunStartupSetup && !setupFlowWasShown) ||
-            (!isAdmin && !isElevatedLaunch && !suppressStartupSetup))
-        {
-            if (!shouldRunStartupSetup &&
-                !shouldOfferInstallOrUpdate &&
-                StartupTaskService.GetStatus() == StartupTaskStatus.Ready &&
+            if (!InstalledAppService.ShouldOfferInstallOrUpdate(exePath) &&
                 StartElevatedScheduledTaskAndVerify() != StartupTaskLaunchResult.Failed)
-            {
                 return;
-            }
 
-            // A setup offered at launch always starts at the language screen.
-            // Only the explicit autostart action in Settings uses the short flow.
-            if (ShowSetupAndStartRuntime(exePath, startupMaintenanceComplete: true)) return;
-            if (!isAdmin &&
-                StartupTaskService.IsReadyForCurrentBuild(out _) &&
-                StartElevatedScheduledTaskAndVerify() != StartupTaskLaunchResult.Failed)
-            {
-                return;
-            }
-        }
-
-        if (ReconcileOtherQuickZoomInstances(exePath) == InstanceStartupDecision.ExitCurrent)
-        {
-            ReleaseSingleInstanceMutex();
+            ShowSetupAndStartRuntime(exePath, startupMaintenanceComplete: true);
             return;
         }
 
@@ -255,49 +220,46 @@ internal static class Program
         finally
         {
             ErrorLog.WriteAlways("Shutdown", "QuickZoom process exiting.");
-            ReleaseSingleInstanceMutex();
         }
     }
 
     private static void InitializeStartupMaintenance(string? exePath)
     {
-        // A filename, Run value or task label cannot establish ownership.
-        // Leave legacy startup entries to the user who created them.
-        if (IsRunningAsAdministrator() && InstalledAppService.IsManagedInstallPath(exePath) &&
-            InstalledAppService.NeedsSecureInstallMigration(exePath))
+        // Legacy files, Run keys and other tasks have no ownership record.
+        // Leave those entries intact for the user to review explicitly.
+        if (!IsRunningAsAdministrator() || string.IsNullOrWhiteSpace(exePath)) return;
+        if (InstalledAppService.IsPendingInstall(exePath))
         {
-            if (TryInstallElevatedScheduledTask(out string migratedExePath, out string? migrationError))
-                ErrorLog.Write("StartupMigration", "Migrated elevated startup payload to secured install path: " + migratedExePath);
-            else
-                ErrorLog.Write("StartupMigration", "Could not migrate the legacy startup install to the secured install path. " + (migrationError ?? string.Empty));
+            using var transaction = InstalledAppService.TryAcquireInstallTransaction(out _);
+            if (transaction != null && InstalledAppService.IsPendingInstall(exePath) &&
+                StartupTaskService.IsReadyForCurrentBuild(exePath, GetCurrentWindowsUserName(), out _))
+                InstalledAppService.TryCommitInstalledPayload(exePath, out _);
+        }
+        else if (InstalledAppService.NeedsSecureInstallMigration(exePath))
+        {
+            InstallStartupTaskForSetup(null);
         }
     }
 
-    private static bool ShowSetupAndStartRuntime(string? exePath, bool startupMaintenanceComplete = false)
+    private static void ShowSetupAndStartRuntime(string? exePath, bool startupMaintenanceComplete = false)
     {
         TrayContext? context = null;
         bool runtimeReady = false;
-        bool preparationStarted = false;
         EventHandler closeSetup = (_, _) => Application.Exit();
         try
         {
-            FirstRunSetup.Show(allowLivePractice: _singleInstanceMutex != null || !IsSingleInstanceActive(), async skipped =>
+            FirstRunSetup.Show(allowLivePractice: true, async skipped =>
             {
-                preparationStarted = true;
                 if (runtimeReady) return;
-                if (context == null && await Task.Run(() =>
-                    ReconcileOtherQuickZoomInstances(exePath, showAlreadyRunningDialog: false)) == InstanceStartupDecision.ExitCurrent)
+                // A previous attempt can time out while the scheduled child
+                // still owns the lease. Never start practice or a second owner.
+                if (_singleInstanceMutex == null && !TryAcquireSingleInstanceMutex())
                 {
-                    if (!HasOtherQuickZoomInstance(null, requireReady: true))
-                        throw new InvalidOperationException("The existing QuickZoom instance has not reported readiness yet.");
+                    if (!await Task.Run(() => HasOtherQuickZoomInstance(null, requireReady: true)))
+                        throw new InvalidOperationException("The startup owner has not reported readiness yet.");
                     runtimeReady = true;
                     return;
                 }
-
-                // Keep mutex acquisition/release on this UI thread. Waiting for
-                // Task Scheduler must leave the setup window responsive.
-                if (_singleInstanceMutex == null && !TryAcquireSingleInstanceMutex())
-                    throw new InvalidOperationException("Another QuickZoom instance is still starting. Retry when it is ready.");
                 _startupYieldingMarker?.Dispose();
                 _startupYieldingMarker = null;
 
@@ -328,7 +290,7 @@ internal static class Program
                 runtimeReady = true;
             });
 
-            if (!runtimeReady) return preparationStarted;
+            if (!runtimeReady) return;
             // The wizard's modal loop has already been serving the hooks and
             // tray. Continue with the same runtime, without restarting it.
             if (context is { IsStartupReady: true })
@@ -336,21 +298,16 @@ internal static class Program
                 context.ThreadExit -= closeSetup;
                 Application.Run(context);
             }
-            return true;
         }
         catch (Exception ex)
         {
             ErrorLog.WriteCrash("Setup.ApplicationRun", ex);
             Environment.ExitCode = 1;
             MessageBox.Show(T("Error.MagnifierInit"), T("Common.AppName"), MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return true;
         }
         finally
         {
             context?.Dispose();
-            _startupYieldingMarker?.Dispose();
-            _startupYieldingMarker = null;
-            if (preparationStarted) ReleaseSingleInstanceMutex();
         }
     }
 
@@ -377,45 +334,6 @@ internal static class Program
         }
     }
 
-    private static bool IsSingleInstanceActive()
-    {
-        try
-        {
-            if (!Mutex.TryOpenExisting(SingleInstanceMutexName, out Mutex? existing))
-            {
-                return false;
-            }
-
-            existing.Dispose();
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool TryAcquireSingleInstanceMutexWithRetry(string? currentExePath)
-    {
-        for (int attempt = 0; attempt < 12; attempt++)
-        {
-            if (TryAcquireSingleInstanceMutex())
-            {
-                return true;
-            }
-
-            if (attempt == 2 &&
-                ReconcileOtherQuickZoomInstances(currentExePath, showAlreadyRunningDialog: false) == InstanceStartupDecision.ExitCurrent)
-            {
-                return false;
-            }
-
-            Thread.Sleep(250);
-        }
-
-        return false;
-    }
-
     private static void ReleaseSingleInstanceMutex()
     {
         try
@@ -429,69 +347,6 @@ internal static class Program
 
         _singleInstanceMutex?.Dispose();
         _singleInstanceMutex = null;
-    }
-
-    private enum InstanceStartupDecision
-    {
-        ContinueCurrent,
-        ExitCurrent
-    }
-
-    private static InstanceStartupDecision ReconcileOtherQuickZoomInstances(string? currentExePath, bool showAlreadyRunningDialog = true)
-    {
-        if (string.IsNullOrWhiteSpace(currentExePath))
-        {
-            return InstanceStartupDecision.ContinueCurrent;
-        }
-
-        Process currentProcess = Process.GetCurrentProcess();
-        string normalizedCurrentPath = Path.GetFullPath(currentExePath);
-        bool currentIsInstalledPreferred = InstalledAppService.IsCurrentInstalledExecutablePath(normalizedCurrentPath);
-        DateTime currentWriteTimeUtc = TryGetExecutableWriteTimeUtc(normalizedCurrentPath);
-
-        foreach (Process otherProcess in Process.GetProcessesByName(currentProcess.ProcessName))
-        {
-            using (otherProcess)
-            {
-                if (!TryGetSameSessionQuickZoomProcessPath(currentProcess, otherProcess, out string? otherExePath))
-                {
-                    continue;
-                }
-
-                if (StartupHandoff.IsYielding(otherProcess)) continue;
-
-                bool otherIsInstalledPreferred = InstalledAppService.IsCurrentInstalledExecutablePath(otherExePath);
-                InstancePreference preference = CompareInstancePreference(
-                    normalizedCurrentPath,
-                    currentWriteTimeUtc,
-                    currentIsInstalledPreferred,
-                    currentProcess,
-                    otherExePath,
-                    otherIsInstalledPreferred,
-                    otherProcess);
-
-                if (preference != InstancePreference.CurrentWins)
-                {
-                    ErrorLog.Write("Startup", "Existing QuickZoom instance wins startup arbitration. " + DescribeProcessInstance(otherProcess, otherExePath));
-                    if (showAlreadyRunningDialog)
-                    {
-                        ShowLatestAlreadyRunningDialog();
-                    }
-
-                    return InstanceStartupDecision.ExitCurrent;
-                }
-
-                TryTerminateOlderQuickZoom(otherProcess, otherExePath);
-                Thread.Sleep(250);
-            }
-        }
-
-        return InstanceStartupDecision.ContinueCurrent;
-    }
-
-    private static void ShowLatestAlreadyRunningDialog()
-    {
-        StartupDialogs.ShowAlreadyRunning();
     }
 
     private static bool IsRunningAsAdministrator()
@@ -509,192 +364,134 @@ internal static class Program
         }
     }
 
-    private static bool TryInstallElevatedScheduledTask(out string installedExePath, out string? errorMessage)
+    private static int InstallStartupTaskForSetup(string? targetUser)
     {
-        installedExePath = GetExecutablePath() ?? string.Empty;
-        using IDisposable? transaction = InstalledAppService.TryAcquireInstallTransaction(out errorMessage);
-        if (transaction == null) return false;
-        if (StartupTaskService.IsReadyForCurrentBuild(out string? readyExePath) &&
-            !string.IsNullOrWhiteSpace(readyExePath))
-        {
-            installedExePath = readyExePath;
-            errorMessage = null;
-            ErrorLog.Write("StartupTaskInstall", "Startup task already targets current build: " + readyExePath);
-            return true;
-        }
-
-        if (!TryPrepareInstalledQuickZoom(out installedExePath, out errorMessage))
-        {
-            return false;
-        }
-
-        if (!TryRegisterElevatedStartupTask(installedExePath, targetUser: null, out errorMessage) ||
-            !InstalledAppService.TryCommitInstalledPayload(installedExePath, out errorMessage)) return false;
-        return true;
-    }
-
-    private static bool TryInstallStartupTaskForSetup(string? targetUser)
-    {
-        if (!IsRunningAsAdministrator())
-        {
-            ErrorLog.Write("FirstRunSetup.Startup", "The startup-service helper was not elevated.");
-            return false;
-        }
-
+        if (!IsRunningAsAdministrator()) return 1;
+        string? source = GetExecutablePath();
+        if (!InstalledAppService.IsStandalonePayload(source)) return 3;
+        string user = string.IsNullOrWhiteSpace(targetUser) ? GetCurrentWindowsUserName() : targetUser;
+        if (string.IsNullOrWhiteSpace(user)) return 1;
         try
         {
-            using IDisposable? transaction = InstalledAppService.TryAcquireInstallTransaction(out string? transactionError);
-            if (transaction == null)
-            {
-                ErrorLog.Write("FirstRunSetup.Startup", transactionError ?? "Could not acquire the installation lock.");
-                return false;
-            }
-            if (!TryPrepareInstalledQuickZoom(out string installedExePath, out string? errorMessage))
-            {
-                ErrorLog.Write("FirstRunSetup.Startup", errorMessage ?? "Could not prepare the managed install.");
-                return false;
-            }
+            using var transaction = InstalledAppService.TryAcquireInstallTransaction(out _);
+            if (transaction == null) return 1;
+            StartupTaskInfo previous = StartupTaskService.ReadForInstall();
+            if (!string.IsNullOrWhiteSpace(previous.UserId) && !StartupTaskService.UserMatches(previous.UserId, user))
+                return 2;
+            if (!CanReplaceTask(previous, user)) return 1;
 
-            if (!TryRegisterElevatedStartupTask(installedExePath, targetUser, out errorMessage))
-            {
-                ErrorLog.Write("FirstRunSetup.Startup", errorMessage ?? "Could not register the startup task.");
-                return false;
-            }
+            // Do not discard any directory still referenced by a task, even
+            // after an interrupted install or rollback.
+            InstalledAppService.DiscardPendingInstalls(previous.ExecutePath);
+            if (previous.Status == StartupTaskStatus.Ready) return 0;
+            if (!InstalledAppService.TryPrepareInstalledPayload(source!, out string staged, out _))
+                return 1;
 
-            if (!InstalledAppService.TryCommitInstalledPayload(installedExePath, out errorMessage))
+            try
             {
-                ErrorLog.Write("FirstRunSetup.Startup", errorMessage ?? "Could not commit the managed install.");
-                return false;
+                return CommitStartupUpdate(
+                    register: () => RegisterStartupTask(staged, user, previous),
+                    verify: () => StartupTaskService.IsReadyForCurrentBuild(staged, user, out _),
+                    commit: () => InstalledAppService.TryCommitInstalledPayload(staged, out _),
+                    rollback: () => RollbackStartupTask(staged, user, previous)) ? 0 : 1;
             }
-
-            bool ready = StartupTaskService.WaitUntilReady(installedExePath, targetUser);
-            ErrorLog.Write(
-                "FirstRunSetup.Startup",
-                ready
-                    ? "The startup service was created and verified."
-                    : "The startup task was created, but verification did not complete.");
-            return ready;
+            finally
+            {
+                StartupTaskService.InvalidateCache();
+            }
         }
         catch (Exception ex)
         {
             ErrorLog.Write("FirstRunSetup.Startup", ex);
-            return false;
+            return 1;
         }
     }
 
-    private static bool TryPrepareInstalledQuickZoom(out string installedExePath, out string? errorMessage)
+    private static bool CanReplaceTask(StartupTaskInfo previous, string user) =>
+        previous.Status == StartupTaskStatus.Missing ||
+        (previous.Status != StartupTaskStatus.Unknown && previous.IsManagedDefinition &&
+         !string.IsNullOrWhiteSpace(previous.DefinitionXml) && !string.IsNullOrWhiteSpace(user) &&
+         StartupTaskService.UserMatches(previous.UserId, user));
+
+    private static bool CommitStartupUpdate(Func<bool> register, Func<bool> verify, Func<bool> commit, Action rollback)
     {
-        string? exePath = GetExecutablePath();
-        if (string.IsNullOrWhiteSpace(exePath))
-        {
-            installedExePath = string.Empty;
-            errorMessage = T("Startup.ErrorMissingExePath");
-            return false;
-        }
-
-        if (!InstalledAppService.TryPrepareInstalledPayload(exePath, out installedExePath, out errorMessage))
-        {
-            errorMessage = T("Startup.SetupCopyFailedBody");
-            return false;
-        }
-
-        return true;
-    }
-
-    private static bool TryRegisterElevatedStartupTask(string installedExePath, string? targetUser, out string? errorMessage)
-    {
-        var stopwatch = Stopwatch.StartNew();
-        string? taskDefinitionPath = null;
-        errorMessage = null;
-
-        string currentUser = !string.IsNullOrWhiteSpace(targetUser)
-            ? targetUser
-            : GetCurrentWindowsUserName();
-        if (string.IsNullOrWhiteSpace(currentUser))
-        {
-            errorMessage = T("Startup.ErrorMissingUser");
-            ErrorLog.Write("StartupTaskInstall", "Could not determine target startup user.");
-            return false;
-        }
-
-        if (StartupTaskService.IsReadyForCurrentBuild(installedExePath, currentUser, out StartupTaskInfo readyInfo))
-        {
-            ErrorLog.Write("StartupTaskInstall", $"Startup task already targets current build. Check completed in {ErrorLog.FormatElapsed(stopwatch.Elapsed)}. {DescribeStartupTask(readyInfo)}");
-            return true;
-        }
-
+        bool published = false;
         try
         {
-            if (!InstalledAppService.IsSecureInstallPath(installedExePath))
-                throw new InvalidOperationException("The startup executable is not in a protected managed install.");
-            taskDefinitionPath = Path.Combine(Path.GetDirectoryName(installedExePath)!, Guid.NewGuid().ToString("N") + ".task.xml");
-            WriteStartupTaskDefinition(taskDefinitionPath, installedExePath, currentUser);
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
-                Arguments = "/Create /TN " + QuoteArgument(StartupTaskService.ElevatedStartupTaskName) +
-                    " /XML " + QuoteArgument(taskDefinitionPath) + " /F",
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            using var process = Process.Start(startInfo);
-            if (process == null)
-            {
-                errorMessage = T("Startup.ErrorTaskRegistrationLaunch");
-                ErrorLog.Write("StartupTaskInstall", $"schtasks.exe launch failed after {ErrorLog.FormatElapsed(stopwatch.Elapsed)}.");
-                return false;
-            }
-
-            if (!ProcessOutput.TryRead(process, 15000, out string output, out string error))
-            {
-                errorMessage = T("Startup.ErrorTaskRegistrationTimeout");
-                ErrorLog.Write("StartupTaskInstall", $"{errorMessage} Elapsed={ErrorLog.FormatElapsed(stopwatch.Elapsed)}.");
-                return false;
-            }
-
-            bool success = process.ExitCode == 0;
-            if (!success)
-            {
-                errorMessage = T("Startup.ErrorTaskRegistrationFailed");
-                ErrorLog.Write("StartupTaskInstall", $"Task registration failed after {ErrorLog.FormatElapsed(stopwatch.Elapsed)}. StdOut: {output} StdErr: {error}");
-                return false;
-            }
-
-            StartupTaskService.InvalidateCache();
-            if (!StartupTaskService.IsReadyForCurrentBuild(installedExePath, currentUser, out StartupTaskInfo verifiedInfo))
-            {
-                errorMessage = T("Startup.ErrorTaskRegistrationFailed");
-                ErrorLog.Write("StartupTaskInstall", $"Task registration finished but verification failed after {ErrorLog.FormatElapsed(stopwatch.Elapsed)}. ExpectedUser={currentUser}; ExpectedPath={installedExePath}; {DescribeStartupTask(verifiedInfo)}");
-                return false;
-            }
-
-            ErrorLog.Write("StartupTaskInstall", $"Startup task registration completed and verified in {ErrorLog.FormatElapsed(stopwatch.Elapsed)}. {DescribeStartupTask(verifiedInfo)}");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            errorMessage = T("Startup.ErrorUnexpected");
-            ErrorLog.Write("StartupTaskInstall", $"Unexpected startup task registration error after {ErrorLog.FormatElapsed(stopwatch.Elapsed)}. {ex}");
-            return false;
+            published = register() && verify() && commit();
+            return published;
         }
         finally
         {
-            if (!string.IsNullOrWhiteSpace(taskDefinitionPath))
-            {
-                try
-                {
-                    File.Delete(taskDefinitionPath);
-                }
-                catch
-                {
-                    // Best effort.
-                }
-            }
+            if (!published) rollback();
         }
+    }
+
+    private static bool RegisterStartupTask(string staged, string user, StartupTaskInfo previous)
+    {
+        if (!InstalledAppService.IsSecureInstallPath(staged)) return false;
+        // Recheck the snapshot after copying the payload. A foreign or edited
+        // definition must not be overwritten merely because the name matches.
+        StartupTaskInfo current = StartupTaskService.ReadForInstall();
+        if (!CanReplaceTask(current, user) || current.DefinitionXml != previous.DefinitionXml) return false;
+        return RegisterTaskDefinition(staged, previous.Status != StartupTaskStatus.Missing,
+            path => WriteStartupTaskDefinition(path, staged, user));
+    }
+
+    private static void RollbackStartupTask(string staged, string user, StartupTaskInfo previous)
+    {
+        StartupTaskInfo current = StartupTaskService.ReadForInstall(staged);
+        if (current.Status == StartupTaskStatus.Unknown) return; // retain the pending copy for recovery
+        if (PathsEqual(current.ExecutePath, staged))
+        {
+            if (!CanReplaceTask(current, user)) return;
+            bool reverted = previous.Status == StartupTaskStatus.Missing
+                ? RunSchedulerCommand("/Delete /TN " + QuoteArgument(StartupTaskService.ElevatedStartupTaskName) + " /F")
+                : RegisterTaskDefinition(staged, overwrite: true,
+                    path => File.WriteAllText(path, previous.DefinitionXml!, Encoding.Unicode));
+            if (!reverted)
+            {
+                ErrorLog.Write("StartupTaskInstall.Rollback", "Startup rollback could not complete.");
+                return;
+            }
+            current = StartupTaskService.ReadForInstall();
+        }
+        if (current.Status != StartupTaskStatus.Unknown)
+            InstalledAppService.DiscardPendingInstalls(current.ExecutePath);
+    }
+
+    private static bool RegisterTaskDefinition(string staged, bool overwrite, Action<string> write)
+    {
+        string path = Path.Combine(Path.GetDirectoryName(staged)!, Guid.NewGuid().ToString("N") + ".task.xml");
+        try
+        {
+            write(path);
+            return RunSchedulerCommand("/Create /TN " + QuoteArgument(StartupTaskService.ElevatedStartupTaskName) +
+                " /XML " + QuoteArgument(path) + (overwrite ? " /F" : ""));
+        }
+        finally
+        {
+            try { File.Delete(path); }
+            catch (Exception ex) { ErrorLog.Write("StartupTaskInstall.Cleanup", ex); }
+        }
+    }
+
+    private static bool RunSchedulerCommand(string arguments)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
+            Arguments = arguments,
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using Process? process = Process.Start(startInfo);
+        if (process == null) return false;
+        process.StandardInput.Close();
+        return ProcessOutput.TryRead(process, 15000, out _, out _) && process.ExitCode == 0;
     }
 
     private static void WriteStartupTaskDefinition(string path, string installedExePath, string currentUser)
@@ -718,7 +515,7 @@ internal static class Program
             new XElement(taskNamespace + "Task",
                 new XAttribute("version", "1.3"),
                 new XElement(taskNamespace + "RegistrationInfo",
-                    new XElement(taskNamespace + "Description", "Launch QuickZoom at user logon with highest privileges.")),
+                    new XElement(taskNamespace + "Description", StartupTaskService.TaskDescription)),
                 new XElement(taskNamespace + "Triggers",
                     new XElement(taskNamespace + "LogonTrigger",
                         new XElement(taskNamespace + "Enabled", true),
@@ -827,8 +624,8 @@ internal static class Program
 
     private static async Task<StartupTaskLaunchResult> StartElevatedScheduledTaskForSetupAsync()
     {
-        string? targetExePath = null;
-        if (!await Task.Run(() => StartupTaskService.IsReadyForCurrentBuild(out targetExePath)))
+        StartupTaskInfo target = await StartupTaskService.GetStatusInfoAsync(forceRefresh: true);
+        if (target.Status != StartupTaskStatus.Ready || string.IsNullOrWhiteSpace(target.ExecutePath))
             return StartupTaskLaunchResult.Failed;
         IDisposable? yielding = StartupHandoff.MarkYielding();
         if (yielding == null) return StartupTaskLaunchResult.Failed;
@@ -840,7 +637,7 @@ internal static class Program
             // Only the blocking process operations run in the background; the
             // mutex belongs to the setup UI thread before and after this await.
             replacementReady = await Task.Run(() => TryStartElevatedScheduledTask() &&
-                WaitForOtherQuickZoomInstance(targetExePath, timeoutMs: 15000, pollMs: 100));
+                WaitForOtherQuickZoomInstance(target.ExecutePath, timeoutMs: 15000, pollMs: 100));
         }
         catch (Exception ex)
         {
@@ -867,9 +664,7 @@ internal static class Program
             return;
         }
 
-        // Keep a pending launch or the still-visible setup success page out of
-        // runtime arbitration. Another launch must not terminate the wizard as
-        // an older runtime before the user dismisses it.
+        // Older versions still check this marker during launch arbitration.
         _startupYieldingMarker = marker;
     }
 
@@ -901,7 +696,8 @@ internal static class Program
     {
         try
         {
-            return WindowsIdentity.GetCurrent().Name;
+            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            return identity.Name;
         }
         catch (Exception ex)
         {
@@ -990,27 +786,27 @@ internal static class Program
 
     private static bool HasOtherQuickZoomInstance(string? expectedExePath, bool requireReady = false)
     {
-        Process currentProcess = Process.GetCurrentProcess();
+        using Process currentProcess = Process.GetCurrentProcess();
+        bool ready = false;
         foreach (Process otherProcess in Process.GetProcessesByName(currentProcess.ProcessName))
         {
             using (otherProcess)
             {
-                if (!TryGetSameSessionQuickZoomProcessPath(currentProcess, otherProcess, out string? otherExePath))
+                if (ready || !TryGetSameSessionQuickZoomProcessPath(currentProcess, otherProcess, out string? otherExePath))
                 {
                     continue;
                 }
 
                 if (!string.IsNullOrWhiteSpace(expectedExePath) && !PathsEqual(otherExePath, expectedExePath))
                 {
-                    ErrorLog.Write("StartupTaskRun", "Ignoring replacement candidate because it is not the task target. " + DescribeProcessInstance(otherProcess, otherExePath));
                     continue;
                 }
 
-                if (!requireReady || StartupHandoff.IsReady(otherProcess)) return true;
+                ready = !requireReady || StartupHandoff.IsReady(otherProcess);
             }
         }
 
-        return false;
+        return ready;
     }
 
     private static bool TryGetSameSessionQuickZoomProcessPath(Process currentProcess, Process otherProcess, out string otherExePath)
@@ -1041,149 +837,6 @@ internal static class Program
 
         otherExePath = path;
         return true;
-    }
-
-    private static bool ShouldYieldToNewerInstance(string? exePath)
-    {
-        if (string.IsNullOrWhiteSpace(exePath))
-        {
-            return false;
-        }
-
-        string currentExePath = Path.GetFullPath(exePath);
-        bool currentIsInstalledPreferred = InstalledAppService.IsCurrentInstalledExecutablePath(currentExePath);
-        DateTime currentWriteTimeUtc = TryGetExecutableWriteTimeUtc(currentExePath);
-        Process currentProcess = Process.GetCurrentProcess();
-
-        foreach (Process otherProcess in Process.GetProcessesByName(currentProcess.ProcessName))
-        {
-            using (otherProcess)
-            {
-                if (!TryGetSameSessionQuickZoomProcessPath(currentProcess, otherProcess, out string? otherExePath))
-                {
-                    continue;
-                }
-
-                if (StartupHandoff.IsYielding(otherProcess)) continue;
-
-                bool otherIsInstalledPreferred = InstalledAppService.IsCurrentInstalledExecutablePath(otherExePath);
-                InstancePreference preference = CompareInstancePreference(
-                    currentExePath,
-                    currentWriteTimeUtc,
-                    currentIsInstalledPreferred,
-                    currentProcess,
-                    otherExePath,
-                    otherIsInstalledPreferred,
-                    otherProcess);
-
-                if (preference == InstancePreference.OtherWins)
-                {
-                    ErrorLog.Write("Startup", "Yielding to a newer or preferred QuickZoom instance. " + DescribeProcessInstance(otherProcess, otherExePath));
-                    return true;
-                }
-
-                if (preference == InstancePreference.CurrentWins)
-                {
-                    TryTerminateOlderQuickZoom(otherProcess, otherExePath);
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private static string DescribeStartupTask(StartupTaskInfo info)
-    {
-        return $"Status={info.Status}; User={info.UserId ?? "<none>"}; Path={info.ExecutePath ?? "<none>"}; Args={info.Arguments ?? "<none>"}; Details={info.Details ?? "<none>"}";
-    }
-
-    private static string DescribeProcessInstance(Process process, string exePath)
-    {
-        string started = "<unknown>";
-        try
-        {
-            started = process.StartTime.ToString("yyyy-MM-dd HH:mm:ss");
-        }
-        catch
-        {
-            // Access can fail for a process exiting during inspection.
-        }
-
-        return $"PID={process.Id}; Build={TryGetExecutableBuildNumber(exePath)}; Started={started}; Path={exePath}";
-    }
-
-    private enum InstancePreference
-    {
-        Undetermined,
-        CurrentWins,
-        OtherWins
-    }
-
-    private static InstancePreference CompareInstancePreference(
-        string currentExePath,
-        DateTime currentWriteTimeUtc,
-        bool currentIsInstalledPreferred,
-        Process currentProcess,
-        string otherExePath,
-        bool otherIsInstalledPreferred,
-        Process otherProcess)
-    {
-        int currentBuildNumber = TryGetExecutableBuildNumber(currentExePath);
-        if (currentBuildNumber <= 0)
-        {
-            currentBuildNumber = AppInfo.BuildNumber;
-        }
-
-        int otherBuildNumber = TryGetExecutableBuildNumber(otherExePath);
-        if (currentBuildNumber > 0 && otherBuildNumber > 0 && currentBuildNumber != otherBuildNumber)
-        {
-            return currentBuildNumber > otherBuildNumber
-                ? InstancePreference.CurrentWins
-                : InstancePreference.OtherWins;
-        }
-
-        if (currentIsInstalledPreferred != otherIsInstalledPreferred)
-        {
-            return currentIsInstalledPreferred ? InstancePreference.CurrentWins : InstancePreference.OtherWins;
-        }
-
-        DateTime otherWriteTimeUtc = TryGetExecutableWriteTimeUtc(otherExePath);
-        if (currentWriteTimeUtc != DateTime.MinValue &&
-            otherWriteTimeUtc != DateTime.MinValue &&
-            currentWriteTimeUtc != otherWriteTimeUtc)
-        {
-            return currentWriteTimeUtc > otherWriteTimeUtc
-                ? InstancePreference.CurrentWins
-                : InstancePreference.OtherWins;
-        }
-
-        try
-        {
-            return currentProcess.StartTime <= otherProcess.StartTime
-                ? InstancePreference.CurrentWins
-                : InstancePreference.OtherWins;
-        }
-        catch
-        {
-            return InstancePreference.Undetermined;
-        }
-    }
-
-    private static void TryTerminateOlderQuickZoom(Process otherProcess, string otherExePath)
-    {
-        try
-        {
-            ErrorLog.Write("Startup", "Attempting to stop older QuickZoom instance. " + DescribeProcessInstance(otherProcess, otherExePath));
-            otherProcess.Kill(entireProcessTree: false);
-            if (!otherProcess.WaitForExit(2000))
-            {
-                ErrorLog.Write("Startup", "Older QuickZoom instance did not exit within the timeout. " + DescribeProcessInstance(otherProcess, otherExePath));
-            }
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.Write("Startup", "Could not stop older QuickZoom instance at " + otherExePath + ". " + ex.Message);
-        }
     }
 
     private static bool LooksLikeQuickZoomExecutable(string exePath)
@@ -1244,59 +897,6 @@ internal static class Program
         return null;
     }
 
-    private static int TryGetExecutableBuildNumber(string exePath)
-    {
-        int fileBuildNumber = 0;
-        int pathBuildNumber = 0;
-        try
-        {
-            FileVersionInfo info = FileVersionInfo.GetVersionInfo(exePath);
-            int metadataBuildNumber = Math.Max(info.FileBuildPart, info.FilePrivatePart);
-            if (metadataBuildNumber > 0)
-            {
-                fileBuildNumber = metadataBuildNumber;
-            }
-        }
-        catch
-        {
-            // Fall through to path parsing.
-        }
-
-        try
-        {
-            DirectoryInfo? directory = Directory.GetParent(exePath);
-            while (directory != null)
-            {
-                if (directory.Name.StartsWith("Build ", StringComparison.OrdinalIgnoreCase) &&
-                    int.TryParse(directory.Name["Build ".Length..], out int buildNumber))
-                {
-                    pathBuildNumber = buildNumber;
-                    break;
-                }
-
-                directory = directory.Parent;
-            }
-        }
-        catch
-        {
-            // Ignore path parsing failures.
-        }
-
-        return Math.Max(fileBuildNumber, pathBuildNumber);
-    }
-
-    private static DateTime TryGetExecutableWriteTimeUtc(string exePath)
-    {
-        try
-        {
-            return File.GetLastWriteTimeUtc(exePath);
-        }
-        catch
-        {
-            return DateTime.MinValue;
-        }
-    }
-
     private static bool PathsEqual(string? left, string? right)
     {
         if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
@@ -1308,10 +908,5 @@ internal static class Program
             Path.GetFullPath(left),
             Path.GetFullPath(right),
             StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static void LogFatalException(string source, Exception? exception)
-    {
-        ErrorLog.WriteCrash(source, exception);
     }
 }

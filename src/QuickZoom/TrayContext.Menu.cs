@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Reflection;
@@ -39,50 +40,30 @@ internal sealed partial class TrayContext
             return;
         }
 
+        _currentRuntime = this;
+        _emergencyExit = new EmergencyExit(this);
         ApplyThemePreference(force: true);
         SubscribeThemeChanges();
         SubscribeDisplayChanges();
         InstallHook();
         InstallKeyboardHook();
+        StartInputTimers();
         InitTimers();
-        _emergencyExit = new EmergencyExit(this);
         _coreRuntimeInitialized = true;
     }
 
     private void StartDeferredStartupIfNeeded()
     {
-        if (IsShellReady())
-        {
-            CompleteStartupInitialization();
-            return;
-        }
-
-        _startupTimer = new System.Windows.Forms.Timer
-        {
-            Interval = 1000
-        };
-        _startupTimer.Tick += (_, _) =>
-        {
-            RunGuarded("Startup.DeferredInitialization", () =>
-            {
-                if (!IsShellReady())
-                {
-                    return;
-                }
-
-                _startupTimer?.Stop();
-                _startupTimer?.Dispose();
-                _startupTimer = null;
-                CompleteStartupInitialization();
-            });
-        };
-        _startupTimer.Start();
+        ScheduleTrayIconRecovery();
+        if (IsShellReady()) RunTrayRecoveryAttempt();
     }
 
     internal bool IsStartupReady => _coreRuntimeInitialized && _startupInitialized && !_runtimeStopped;
 
     internal async Task WaitForStartupReadyAsync()
     {
+        if (!IsStartupReady && !_runtimeStopped && _trayRecoveryTimer?.Enabled == false)
+            StartDeferredStartupIfNeeded();
         long deadline = Environment.TickCount64 + 15000;
         while (!IsStartupReady)
         {
@@ -94,74 +75,34 @@ internal sealed partial class TrayContext
 
     private void CompleteStartupInitialization()
     {
-        if (_startupInitialized)
-        {
-            RestoreTrayIcon();
-            return;
-        }
-
-        try
-        {
-            BuildMenuAndTray();
-            _startupInitialized = true;
-            _startupReadyMarker ??= StartupHandoff.MarkReady();
-            SignalStartupReady();
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.WriteThrottled("Startup.TrayInitialization", ex);
-        }
+        if (_runtimeStopped || _screenshotMode || _setupPracticeMode) return;
+        if (_trayRecoveryTimer?.Enabled != true) ScheduleTrayIconRecovery();
+        RunTrayRecoveryAttempt();
     }
 
     private void OnTaskbarCreated()
     {
-        if (!_startupInitialized)
-        {
-            if (IsShellReady())
-            {
-                _startupTimer?.Stop();
-                _startupTimer?.Dispose();
-                _startupTimer = null;
-                CompleteStartupInitialization();
-            }
-
-            return;
-        }
-
-        ScheduleTrayIconRecovery();
+        if (_runtimeStopped) return;
+        ClearTrayReadiness();
+        StartDeferredStartupIfNeeded();
     }
 
-    private static bool IsShellReady()
+    private void ClearTrayReadiness()
     {
-        return FindWindow("Shell_TrayWnd", null) != IntPtr.Zero;
+        _startupReadyMarker?.Dispose();
+        _startupReadyMarker = null;
+        _startupInitialized = false;
     }
 
-    private void BuildMenuAndTray()
-    {
-        ApplyThemePreference(force: true);
-        CreateNotifyIcon();
-        UpdateStartupServiceStatusLabel();
-    }
+    private static bool IsShellReady() => FindWindow("Shell_TrayWnd", null) != IntPtr.Zero;
 
-    private void CreateNotifyIcon()
+    private bool RegisterTrayIcon()
     {
-        if (_tray != null)
-        {
-            _tray.Visible = false;
-            _tray.Dispose();
-        }
-
+        if (!IsShellReady() || _shellMessageWindow == null) return false;
         _iconRef ??= LoadEmbeddedIconBySuffix("magnifier-dark.ico")
                     ?? Icon.ExtractAssociatedIcon(Application.ExecutablePath)
-                    ?? SystemIcons.Application;
-
-        _tray = new NotifyIcon
-        {
-            Icon = _iconRef,
-            Visible = true,
-            Text = L("Common.AppName")
-        };
-        _tray.MouseUp += OnTrayMouseUp;
+                    ?? (Icon)SystemIcons.Application.Clone();
+        return _shellMessageWindow.EnsureRegistered(_iconRef, L("Common.AppName"));
     }
 
     private void SignalStartupReady()
@@ -183,70 +124,56 @@ internal sealed partial class TrayContext
         }
     }
 
-    private bool RestoreTrayIcon()
-    {
-        if (!IsShellReady())
-        {
-            return false;
-        }
-
-        try
-        {
-            CreateNotifyIcon();
-            if (_trayPopup != null && !_trayPopup.IsDisposed)
-            {
-                RebuildTrayPopupIfOpen();
-            }
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            ErrorLog.WriteAlways("Startup.TrayRestore", ex.ToString());
-            return false;
-        }
-    }
-
     private void ScheduleTrayIconRecovery()
     {
-        _trayRecoveryAttemptsRemaining = 15;
-        _trayRecoverySuccessfulPasses = 0;
-        _trayRecoveryTimer?.Stop();
-        _trayRecoveryTimer?.Start();
+        if (_runtimeStopped || _trayRecoveryTimer == null) return;
+        _trayRecoveryAttemptsRemaining = 10;
+        _trayRecoveryTimer.Start();
     }
 
     private void RunTrayRecoveryAttempt()
     {
-        if (_trayRecoveryAttemptsRemaining-- <= 0)
-        {
-            _trayRecoveryTimer?.Stop();
-            ErrorLog.WriteAlways("Startup.TrayRecovery", "Tray icon recovery timed out while waiting for Explorer.");
-            return;
-        }
-
-        if (!RestoreTrayIcon())
-        {
-            return;
-        }
-
-        _trayRecoverySuccessfulPasses++;
-        if (_trayRecoverySuccessfulPasses < 3)
-        {
-            return;
-        }
-
-        _trayRecoveryTimer?.Stop();
-        ErrorLog.WriteAlways("Startup.TrayRecovery", "Tray icon registration restored.");
+        TryRecoverTray(RegisterTrayIcon, () => MessageBox.Show(L("Error.TrayUnavailable"), L("Common.AppName"),
+            MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) == DialogResult.Retry);
     }
 
-    private void OnTrayMouseUp(object? sender, MouseEventArgs e)
+    private void TryRecoverTray(Func<bool> register, Func<bool> retry)
     {
-        if (e.Button is not (MouseButtons.Left or MouseButtons.Right))
+        if (_runtimeStopped || _trayRecoveryPrompt || _trayRecoveryTimer == null) return;
+        bool registered = false;
+        try { registered = register(); }
+        catch (Exception ex) { ErrorLog.WriteThrottled("Startup.TrayRegistration", ex); }
+        if (registered)
         {
+            _trayRecoveryTimer.Stop();
+            if (!_startupInitialized)
+            {
+                _startupInitialized = true;
+                if (_invertColors) ApplyTransformCurrentPoint();
+                if (!_screenshotMode)
+                {
+                    _startupReadyMarker ??= StartupHandoff.MarkReady();
+                    SignalStartupReady();
+                }
+            }
             return;
         }
 
-        ToggleTrayPopup(Cursor.Position);
+        if (--_trayRecoveryAttemptsRemaining > 0) return;
+        _trayRecoveryTimer.Stop();
+        ClearTrayReadiness();
+        _trayRecoveryPrompt = true;
+        try
+        {
+            ResetShortcutState();
+            _invertColors = false;
+            DisableMagAndReset();
+            if (retry())
+                ScheduleTrayIconRecovery();
+            else
+                ExitThread();
+        }
+        finally { _trayRecoveryPrompt = false; }
     }
 
     private void ToggleTrayPopup(Point anchor)
@@ -910,11 +837,14 @@ internal sealed partial class TrayContext
                     return;
                 }
 
-                if (_zoomMode == ZoomMode.Fullscreen && _animTimer != null && _animTimer.Enabled)
+                if (_suspendPerMonitorTrackingForShellUi)
                 {
+                    UpdateShellUiTrackingState();
+                    if (!IsPerMonitorTrackingSuspended) ApplyTransformCurrentPoint();
                     return;
                 }
 
+                if (_animTimer?.Enabled == true) return;
                 if (GetCursorPos(out var pt))
                 {
                     ApplyTransformAtPoint(pt, PercentToMag(_zoomPercent));
@@ -958,10 +888,12 @@ internal sealed partial class TrayContext
 
     private bool ShouldRunFollowTimer()
     {
-        return !_runtimeStopped && _enabled &&
-               _magActive &&
-               _zoomPercent > 100 &&
-               _followCursor;
+        if (_runtimeStopped || !_magActive || _magnifierResetPending) return false;
+        if (_suspendPerMonitorTrackingForShellUi) return true;
+        if (!_followCursor || (_suspendPerMonitorTrackingForMenu &&
+            _zoomMode == ZoomMode.Fullscreen && !_useFullscreenBackend)) return false;
+        return (_enabled && _zoomPercent > MinPercent) ||
+            (_invertColors && (_zoomMode != ZoomMode.Fullscreen || UseCursorMonitorSelection));
     }
 
     private void UpdateFollowTimerState()
@@ -1181,15 +1113,19 @@ internal sealed partial class TrayContext
 
     private void SuspendPerMonitorTracking()
     {
+        _suspendPerMonitorTrackingForMenu = true;
         if (_useFullscreenBackend)
         {
             return;
         }
 
-        _suspendPerMonitorTrackingForMenu = true;
         SetPerMonitorWindowsVisible(false);
-        _animAnchorValid = false;
-        _animTimer?.Stop();
+        if (_animTimer?.Enabled == true)
+        {
+            SettleZoomAnimation();
+            ApplyTransformCurrentPoint();
+        }
+        UpdateFollowTimerState();
     }
 
     private void ResumePerMonitorTracking()
@@ -1200,9 +1136,8 @@ internal sealed partial class TrayContext
         }
 
         _suspendPerMonitorTrackingForMenu = false;
-        SetPerMonitorWindowsVisible(!IsPerMonitorTrackingSuspended);
-
-        if (!IsPerMonitorTrackingSuspended && _magActive && (_zoomPercent > 100 || _invertColors))
+        // Recompute and apply the requested frame before revealing any host.
+        if (!IsPerMonitorTrackingSuspended && _magActive)
         {
             ApplyTransformCurrentPoint();
         }
@@ -1268,6 +1203,7 @@ internal sealed partial class TrayContext
         _followCursor = followCursor;
         if (followCursor) ResetActivityTracking();
         else _focusTracking?.Clear();
+        if (_zoomMode == ZoomMode.Lens && _magActive) ApplyTransformCurrentPoint();
         UpdateFollowTimerState();
 
         SaveSettings();

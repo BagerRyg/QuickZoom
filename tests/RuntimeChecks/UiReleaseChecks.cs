@@ -35,6 +35,22 @@ internal static class UiReleaseChecks
         }
         Console.WriteLine("PASS: held Enter and Space require a release before a second confirmation.");
 
+        Array entries = Array.CreateInstance(ControlType("SettingsSearchEntry"), 0);
+        using var search = (Control)Activator.CreateInstance(ControlType("SettingsSearchControl"),
+            palette, entries, "Search", "None", "Search settings")!;
+        foreach (string field in new[] { "_titleFont", "_detailFont" })
+        {
+            FieldInfo property = search.GetType().GetField(field, Instance)!;
+            ((Font)property.GetValue(search)!).Dispose();
+            property.SetValue(search, new Font("Segoe UI", 120, FontStyle.Regular, GraphicsUnit.Pixel));
+        }
+        Invoke(search, "UpdateMetrics");
+        ListBox results = search.Controls.OfType<ListBox>().Single();
+        if (results.ItemHeight is < 1 or > 255 ||
+            !(bool)search.GetType().GetField("_singleLineResults", Instance)!.GetValue(search)!)
+            throw new Exception("Large search text exceeded the native list item limit.");
+        Console.WriteLine("PASS: oversized settings search rows fit the native list even at high text scales.");
+
         string path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".json");
         const string unreadable = "{corrupt";
         File.WriteAllText(path, unreadable);

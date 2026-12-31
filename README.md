@@ -26,7 +26,7 @@
   <a href="https://dev.ryg.dk/quickzoom/">Website</a>
 </p>
 
-QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.5.0 uses internal build 361.**
+QuickZoom is a free, open-source desktop magnifier built on Windows' native magnification engine. It stays in the notification area near the clock, with mouse and keyboard shortcuts for everyday use. **Version 3.5.0 uses internal build 362.**
 
 ## Get started
 
@@ -122,7 +122,7 @@ To zoom with a side button, open **Shortcuts → Activation key**, press **Mouse
 
 You can also assign a side button to invert colours or pause/resume following. Hold the activation key first, then press the assigned button. Each binding must be unique. Left, right and middle clicks, Z and both sets of +/− keys keep their built-in actions.
 
-When changing a shortcut, press one key or side button. To cancel that key-capture dialog, click its **X**: pressing Escape there can assign Escape as the shortcut key.
+When changing a shortcut, press one key or side button. Press **Escape** or click **X** to cancel. QuickZoom rejects reserved combinations such as Alt+F4 and leaves Ctrl+F available for Settings search.
 
 ## Settings reference
 
@@ -144,11 +144,13 @@ Cursor size and colour can be previewed before enabling **Cursor enhancement**. 
 
 **Done** closes Settings without quitting. **Reset all settings** requires a second click within ten seconds; it resets preferences and active zoom, but does not uninstall QuickZoom or disable its startup task. For exact defaults, control behaviour, and recovery instructions, use the [manual](Manuals/QuickZoom-User-Manual-English.md).
 
+**Mouse, pen and touch** — The portable EXE aligns the moving lens with the mouse pointer. Use the mouse or keyboard for magnified controls. Pen or touch taps can land at the original desktop position. If you see the warning, choose **No** to return to 100%.
+
 ## Setup and automatic startup
 
 The seven-step setup covers language, theme, activation key, a live practice page, data mode, optional automatic startup, and completion. Its Large setup option makes setup easier to read; everyday interface text size is configured separately under Appearance.
 
-QuickZoom can run directly from a local folder without installing automatic startup. If you approve autostart, Windows requests administrator permission. QuickZoom installs a managed copy under `%ProgramFiles%\QuickZoom` and registers the **QuickZoom Startup (Elevated)** scheduled task for sign-in. This is optional and can also be configured later under **About → Set up autostart**.
+Quit any running copy before starting setup or updating. Automatic startup requires the standalone EXE. QuickZoom can run directly from a local folder without installing automatic startup. If you approve autostart, Windows requests administrator permission. QuickZoom installs a managed copy under `%ProgramFiles%\QuickZoom` and registers the **QuickZoom Startup (Elevated)** scheduled task for sign-in. This is optional and can also be configured later under **About → Set up autostart**.
 
 Wait for startup verification, or choose **Skip** to launch manually. **Finish** closes setup after the tray and shortcuts are ready. There is no in-app autostart-off switch or uninstaller; the manuals explain how to disable the task and remove the app.
 

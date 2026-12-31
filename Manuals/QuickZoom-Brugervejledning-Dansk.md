@@ -1,12 +1,12 @@
 # QuickZoom – brugervejledning
 
-**Til QuickZoom 3.5.0, build 361 · Windows 10/11, 64-bit**
+**Til QuickZoom 3.5.0, build 362 · Windows 10/11, 64-bit**
 
 [Read the manual in English](QuickZoom-User-Manual-English.md)
 
 Vi har udviklet QuickZoom for at gøre lille tekst, knapper og andre detaljer på skærmen lettere at se. QuickZoom forstørrer det, du ser på skærmen, uden at ændre skriftstørrelsen eller layoutet i dine gemte dokumenter. Du kan forstørre hele skærmen, bruge en bevægelig linse eller vise et forstørret udsnit langs skærmens kant.
 
-Denne vejledning beskriver funktionerne i build 361. En ældre udgave kan se anderledes ud. Du finder din version under **Åbn indstillinger → Om**.
+Denne vejledning beskriver funktionerne i build 362. En ældre udgave kan se anderledes ud. Du finder din version under **Åbn indstillinger → Om**.
 
 ## Indhold
 
@@ -54,6 +54,8 @@ Sker der ikke noget, skal du åbne QuickZooms menu ved uret og kontrollere, at *
 Tryk på **Ctrl+Shift+F11** for at afslutte QuickZoom, hvis du ikke kan nå menuen ved uret. Hvis QuickZoom ikke svarer, bliver du spurgt, om du vil gennemtvinge en afslutning. Du kan miste ændringer, der ikke er gemt. **Escape** lukker normalt menuer eller indstillinger og lader forstørrelsen være aktiv.
 
 Hvis Windows ikke kan se, at en aktiveringstast eller sideknap holdes nede, kan QuickZoom afbryde genvejen efter fem sekunders inaktivitet. Slip tasten eller knappen, og tryk igen.
+
+**Pen og berøring** — Brug mus eller tastatur til at vælge elementer under forstørrelse. I den bærbare udgave kan et tryk med pen eller finger ramme den oprindelige placering på skrivebordet. Vælg **Nej** ved advarslen for at vende tilbage til 100 %.
 
 ## 2. Gør QuickZoom klar
 
@@ -312,9 +314,9 @@ QuickZoom kan stadig opfange sine kendte handlingstaster, når prioritet er slå
 3. Dialogen lukker, og tasten anvendes med det samme.
 4. Se efter en advarsel eller rød konfliktmeddelelse, og afprøv derefter handlingen.
 
-**Vil du annullere valg af tast, skal du klikke på dialogens X, før du trykker på en tast. Tryk ikke på Escape: i denne version kan Escape blive valgt som selve genvejstasten.**
+**Tryk på Escape, eller klik på X, for at annullere valg af tast.**
 
-Brug forskellige taster til de tre genvejsindstillinger. Undgå Z, fordi den også bruges som den faste genvej til skift af zoomtilstand. Undgå +/− som aktiveringstast, fordi de bruges til zoom. En advarsel eller konfliktmeddelelse i indstillingerne forhindrer ikke nødvendigvis, at et problematisk valg bliver gemt. Vælg en anden tast, hvis der vises en advarsel, eller en handling holder op med at virke.
+Vælg tre forskellige taster. QuickZoom afviser reserverede kombinationer som Alt+F4 og Alt+Tab. Ctrl+F åbner søgning i indstillingerne, også når tasterne er knyttet til en QuickZoom-genvej.
 
 Alt er et praktisk udgangspunkt. Almindelige bogstavtaster kan forstyrre indtastning. Caps Lock ændrer brugen af store bogstaver. Windows-taster kan være i konflikt med Windows, og Fn afhænger af tastaturet. AltGr kan ikke bruges som erstatning for Alt. Du kan gendanne standardtasterne hver for sig ved at vælge Alt, I og F.
 
@@ -416,7 +418,7 @@ Linse kan fremhæve en lille detalje i et program, mens resten af skrivebordet s
 | **Farverne blev ikke normale, da jeg slog Forstørrelse fra.** | Slå også Inverterede farver fra. Zoom og farveinvertering styres hver for sig. |
 | **Alt åbner et andet programs menu, eller en genvej er i konflikt.** | Prøv Giv QuickZoom-genveje prioritet, eller skift den tast, der giver problemer. Ved konflikt mellem Alt+F og en Filer-menu kan du ændre tasten til pause/genoptag eller vælge Kun mus under Genvejstilstand, hvis det passer til din brug. |
 | **Museklik opfører sig mærkeligt, mens jeg zoomer.** | Slip aktiveringstasten, før du klikker som normalt. Når den holdes nede, aktiveres genvejen med venstre og højre museknap til at skifte tilstand. |
-| **En genvej holdt op med at virke, efter at jeg ændrede tasten.** | Gennemgå tastknapper og advarsler. Vælg forskellige taster; gendan Alt/I/F, hvis du er i tvivl. Hvis Escape blev valgt ved en fejl, skal du vælge den ønskede tast igen. |
+| **En genvej holdt op med at virke, efter at jeg ændrede tasten.** | Gennemgå tastknapper og advarsler. Vælg forskellige taster; gendan Alt/I/F, hvis du er i tvivl. |
 | **Zoom virker i almindelige programmer, men ikke i et program med administratorrettigheder.** | Opsæt automatisk start under Om, og godkend Windows-meddelelsen. Gem dit arbejde, log af Windows, og log på igen, så den oprettede opgave starter QuickZoom. Spørg IT, hvis du ikke kan godkende opsætningen. |
 | **Markørens størrelse eller farve ændres ikke.** | Slå Markørforbedring til. Forhåndsvisningen virker også, når forbedringen er slået fra. Vent et øjeblik på ændringen. Programmer med deres egen musemarkør bruger muligvis ikke den forbedrede Windows-markør. |
 | **Musemarkøren ser forkert ud.** | Prøv Nulstil markør i menuen ved uret. Slå Markørforbedring fra, hvis du vil fjerne QuickZooms ændringer. Afslut om nødvendigt QuickZoom, og vælg dit markørskema igen i Windows. |

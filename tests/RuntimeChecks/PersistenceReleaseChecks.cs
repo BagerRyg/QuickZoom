@@ -1,4 +1,5 @@
 using System.IO;
+using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 
@@ -10,6 +11,7 @@ internal static class PersistenceReleaseChecks
     {
         CheckReplacementRetry(assembly, root);
         Type type = assembly.GetType("QuickZoom.TrayContext", true)!;
+        CheckBlockedWriter(type, root);
         foreach (bool strict in new[] { false, true })
         {
             using var context = (IDisposable)type.GetConstructors()[0].Invoke([null, true, false, Keys.None]);
@@ -31,7 +33,7 @@ internal static class PersistenceReleaseChecks
                 lock (Get<object>("_settingsWriteSync"))
                 {
                     held.Set();
-                    Thread.Sleep(1800);
+                    Thread.Sleep(1250);
                 }
             });
             try
@@ -43,7 +45,7 @@ internal static class PersistenceReleaseChecks
                 if (saved.RootElement.GetProperty("StepPercent").GetInt32() != 84 ||
                     saved.RootElement.GetProperty("StrictDataMode").GetBoolean() != strict)
                     throw new Exception("Shutdown returned before the slow in-flight settings save completed.");
-                Console.WriteLine("PASS: shutdown preserves an in-flight save exceeding the worker wait; strict=" + strict);
+                Console.WriteLine("PASS: shutdown preserves an in-flight save within its grace period; strict=" + strict);
             }
             finally
             {
@@ -52,6 +54,61 @@ internal static class PersistenceReleaseChecks
                 Set("_screenshotMode", true);
                 Set("_runtimeStopped", false);
             }
+        }
+    }
+
+    private static void CheckBlockedWriter(Type type, string root)
+    {
+        using var context = (IDisposable)type.GetConstructors()[0].Invoke([null, true, false, Keys.None]);
+        void Set(string name, object value) => type.GetField(name, Instance)!.SetValue(context, value);
+        object Get(string name) => type.GetField(name, Instance)!.GetValue(context)!;
+        void Call(string name) => type.GetMethod(name, Instance)!.Invoke(context, null);
+        string path = Path.Combine(root, "blocked-save.json");
+        File.WriteAllText(path, "{}");
+        Set("_settingsPath", path);
+        Set("_screenshotMode", false);
+        Set("_runtimeStopped", true);
+        Call("LoadSettings");
+        using var held = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Task blocker = Task.Run(() =>
+        {
+            lock (Get("_settingsWriteSync"))
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(6));
+            }
+        });
+        try
+        {
+            if (!held.Wait(TimeSpan.FromSeconds(5))) throw new Exception("Could not stall test writer.");
+            Call("SaveSettings");
+            Call("QueueSettingsSave");
+            Task writer = (Task)Get("_settingsSaveTask");
+            for (int step = 1; step <= 100; step++)
+            {
+                Set("_stepPercent", step);
+                Call("SaveSettings");
+                Call("QueueSettingsSave");
+                if (!ReferenceEquals(writer, Get("_settingsSaveTask"))) throw new Exception("Another writer was queued.");
+            }
+            Stopwatch watch = Stopwatch.StartNew();
+            Call("FlushSettingsSave");
+            if (watch.Elapsed >= TimeSpan.FromSeconds(3) || writer.IsCompleted || File.ReadAllText(path) != "{}")
+                throw new Exception("The UI waited on the filesystem after its shutdown deadline.");
+            release.Set();
+            if (!writer.Wait(TimeSpan.FromSeconds(5))) throw new Exception("Writer did not finish after release.");
+            using JsonDocument saved = JsonDocument.Parse(File.ReadAllText(path));
+            if (saved.RootElement.GetProperty("StepPercent").GetInt32() != 100)
+                throw new Exception("The latest edit was lost.");
+            Console.WriteLine("PASS: blocked I/O uses one writer, bounds shutdown and commits only up to the latest revision");
+        }
+        finally
+        {
+            release.Set();
+            blocker.GetAwaiter().GetResult();
+            Set("_screenshotMode", true);
+            Set("_runtimeStopped", false);
         }
     }
 

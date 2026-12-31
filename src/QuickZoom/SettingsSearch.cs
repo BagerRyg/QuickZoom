@@ -46,7 +46,7 @@ internal sealed class SettingsSearchControl : UserControl, IMessageFilter
     private Font _titleFont;
     private Font _detailFont;
     private int _fieldHeight;
-    private int _resultHeight;
+    private bool _singleLineResults;
     private int _hoveredResultIndex = ListBox.NoMatches;
     private bool _outsideDismissQueued;
 
@@ -602,7 +602,7 @@ internal sealed class SettingsSearchControl : UserControl, IMessageFilter
             e.Bounds.Left + horizontalPadding,
             e.Bounds.Top + verticalPadding,
             Math.Max(1, e.Bounds.Width - (horizontalPadding * 2)),
-            _titleFont.Height + 2);
+            _singleLineResults ? Math.Max(1, e.Bounds.Height - verticalPadding * 2) : _titleFont.Height + 2);
         Rectangle detailBounds = new(
             titleBounds.Left,
             titleBounds.Bottom + ControlDrawing.ScaleLogical(this, 2),
@@ -610,21 +610,26 @@ internal sealed class SettingsSearchControl : UserControl, IMessageFilter
             _detailFont.Height + 2);
         TextRenderer.DrawText(
             e.Graphics,
-            entry.Title,
+            _singleLineResults ? entry.ToString() : entry.Title,
             _titleFont,
             titleBounds,
             titleColor,
-            TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-        string detail = string.IsNullOrWhiteSpace(entry.Description)
-            ? entry.PageTitle
-            : $"{entry.PageTitle}  •  {entry.Description}";
-        TextRenderer.DrawText(
-            e.Graphics,
-            detail,
-            _detailFont,
-            detailBounds,
-            detailColor,
-            TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        if (!_singleLineResults)
+        {
+            string detail = string.IsNullOrWhiteSpace(entry.Description)
+                ? entry.PageTitle
+                : $"{entry.PageTitle}  •  {entry.Description}";
+            TextRenderer.DrawText(
+                e.Graphics,
+                detail,
+                _detailFont,
+                detailBounds,
+                detailColor,
+                TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        }
 
         if (selected && (e.State & DrawItemState.Focus) != 0)
         {
@@ -649,8 +654,12 @@ internal sealed class SettingsSearchControl : UserControl, IMessageFilter
     private void UpdateMetrics()
     {
         _fieldHeight = Math.Max(ControlDrawing.ScaleLogical(this, 38), _input.Font.Height + ControlDrawing.ScaleLogical(this, 14));
-        _resultHeight = Math.Max(ControlDrawing.ScaleLogical(this, 48), _titleFont.Height + _detailFont.Height + ControlDrawing.ScaleLogical(this, 12));
-        _results.ItemHeight = _resultHeight;
+        // Native ListBox rows have an 8-bit height limit. Keep the title at the
+        // user's font size and put the detail inline when two rows cannot fit.
+        int padding = ControlDrawing.ScaleLogical(this, 12);
+        int height = Math.Max(ControlDrawing.ScaleLogical(this, 48), _titleFont.Height + _detailFont.Height + padding);
+        _singleLineResults = height > byte.MaxValue;
+        _results.ItemHeight = _singleLineResults ? Math.Min(byte.MaxValue, _titleFont.Height + padding) : height;
         UpdateExpandedHeight();
         LayoutChildren();
     }

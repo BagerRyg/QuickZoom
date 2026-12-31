@@ -106,7 +106,7 @@ internal sealed partial class TrayContext : ApplicationContext
         Right = 3
     }
 
-    private NotifyIcon _tray = null!;
+    private EmergencyExit? _emergencyExit;
     private Icon? _iconRef;
     private Control _uiInvoker = null!;
     private SettingsActivation? _settingsActivation;
@@ -248,11 +248,10 @@ internal sealed partial class TrayContext : ApplicationContext
     private bool _runtimeStopped;
     private bool _startupInitialized;
     private bool _magInitializationFailureLogged;
-    private System.Windows.Forms.Timer? _startupTimer;
     private System.Windows.Forms.Timer? _trayRecoveryTimer;
     private System.Windows.Forms.Timer? _trayOverlayActivationGuardTimer;
     private int _trayRecoveryAttemptsRemaining;
-    private int _trayRecoverySuccessfulPasses;
+    private bool _trayRecoveryPrompt;
     private ShellMessageWindow? _shellMessageWindow;
     private int _taskbarCreatedMessage;
     private CursorSpotlightOverlay? _cursorSpotlightOverlay;
@@ -309,11 +308,11 @@ internal sealed partial class TrayContext : ApplicationContext
                 return;
             }
 
-            ApplyCursorEnhancementIfNeeded();
             _uiInvoker = new Control();
             _uiInvoker.CreateControl();
             InitializeCoreRuntime();
             InitializeShellIntegration();
+            ApplyCursorEnhancementIfNeeded();
             if (_settingsLoadFailed)
                 StartupDialogs.ShowWarning(L("Common.AppName"), L("Settings.ReadFailedTitle"), L("Settings.ReadFailedBody"));
             try
@@ -381,38 +380,21 @@ internal sealed partial class TrayContext : ApplicationContext
         }
 
         _runtimeStopped = true;
+        if (ReferenceEquals(_currentRuntime, this)) _currentRuntime = null;
+        RunGuarded("Shutdown.Hooks", UninstallInputHooks);
+        _recentCursorSamples.Clear();
+        RunGuarded("Shutdown.Magnification", DisableMagAndReset);
+        if (!_screenshotMode && _cursorEnhancementApplied)
+            RunGuarded("Shutdown.Cursor", RestoreSystemCursorAtShutdown);
+        RunGuarded("Shutdown.Spotlight", () => _cursorSpotlightOverlay?.Dispose());
         RunGuarded("Shutdown.Tracking", () => _focusTracking?.Dispose());
         _focusTracking = null;
         RunGuarded("Shutdown.ReadyMarker", () => _startupReadyMarker?.Dispose());
         _startupReadyMarker = null;
         RunGuarded("Shutdown.Activation", () => _settingsActivation?.Dispose());
         _settingsActivation = null;
-        _recentCursorSamples.Clear();
-        RunGuarded("Shutdown.Magnification", DisableMagAndReset);
-
-        RunGuarded("Shutdown.MouseHook", () =>
-        {
-            if (_hook != IntPtr.Zero)
-            {
-                UnhookWindowsHookEx(_hook);
-                _hook = IntPtr.Zero;
-            }
-        });
-
-        RunGuarded("Shutdown.KeyboardHook", () =>
-        {
-            if (_kbdHook != IntPtr.Zero)
-            {
-                UnhookWindowsHookEx(_kbdHook);
-                _kbdHook = IntPtr.Zero;
-            }
-        });
-
-        RunGuarded("Shutdown.Spotlight", () => _cursorSpotlightOverlay?.Dispose());
-        if (!_screenshotMode && _cursorEnhancementApplied)
-            RunGuarded("Shutdown.Cursor", RestoreSystemCursorAtShutdown);
         RunGuarded("Shutdown.SettingsSave", FlushSettingsSave);
-        foreach (var timer in new[] { _followTimer, _animTimer, _cursorSpotlightTimer, _activationTimer, _startupTimer,
+        foreach (var timer in new[] { _followTimer, _animTimer, _cursorSpotlightTimer,
             _trayRecoveryTimer, _trayOverlayActivationGuardTimer, _settingsSaveTimer, _cursorScaleApplyTimer,
             _resetDefaultsConfirmTimer, _settingsZoomModeApplyTimer })
             RunGuarded("Shutdown.Timer", () => timer?.Dispose());
@@ -435,15 +417,6 @@ internal sealed partial class TrayContext : ApplicationContext
             }
         });
 
-        RunGuarded("Shutdown.TrayIcon", () =>
-        {
-            if (_tray != null)
-            {
-                _tray.Visible = false;
-                _tray.Dispose();
-            }
-        });
-
         RunGuarded("Shutdown.Power", UnsubscribePowerAndSessionChanges);
         RunGuarded("Shutdown.Theme", UnsubscribeThemeChanges);
         RunGuarded("Shutdown.Displays", UnsubscribeDisplayChanges);
@@ -460,37 +433,6 @@ internal sealed partial class TrayContext : ApplicationContext
         {
             if (RestoreSystemCursorScheme(reapplyCursorEnhancement: false)) return;
             if (attempt < 2) Thread.Sleep(25 << attempt);
-        }
-    }
-
-    private sealed class ShellMessageWindow : NativeWindow, IDisposable
-    {
-        private readonly TrayContext _owner;
-        private readonly int _taskbarCreatedMessage;
-
-        public ShellMessageWindow(TrayContext owner, int taskbarCreatedMessage)
-        {
-            _owner = owner;
-            _taskbarCreatedMessage = taskbarCreatedMessage;
-            CreateHandle(new CreateParams());
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == _taskbarCreatedMessage)
-            {
-                _owner.RunGuarded("Startup.TaskbarCreated", _owner.OnTaskbarCreated);
-            }
-
-            base.WndProc(ref m);
-        }
-
-        public void Dispose()
-        {
-            if (Handle != IntPtr.Zero)
-            {
-                DestroyHandle();
-            }
         }
     }
 
@@ -534,7 +476,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void LogTrayFailure(Exception ex)
     {
-        ErrorLog.WriteThrottled("TrayContext", ex);
+        HandleRuntimeFailure("TrayContext", ex);
     }
 
     private void RunOnUiThread(Action action)
@@ -579,7 +521,10 @@ internal sealed partial class TrayContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            ErrorLog.WriteThrottled(source, ex);
+            if (_runtimeStopped || _screenshotMode || source.StartsWith("Shutdown.", StringComparison.Ordinal))
+                ErrorLog.WriteThrottled(source, ex);
+            else
+                HandleRuntimeFailure(source, ex);
         }
     }
 }

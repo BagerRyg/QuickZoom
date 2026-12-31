@@ -38,10 +38,11 @@ internal static class FirstRunSetup
 
     internal static bool ShouldRunAutomatically()
     {
-        if (ReadCompletedVersion() >= CurrentSetupVersion)
+        if (ReadCompletedVersion(out bool pending) >= CurrentSetupVersion)
         {
             return false;
         }
+        if (pending) return true;
 
         // Existing installations predate this setup marker and must not receive
         // an unexpected first-run prompt after updating.
@@ -57,6 +58,8 @@ internal static class FirstRunSetup
     internal static void Show(bool allowLivePractice, Func<bool, Task> prepareRuntime)
     {
         FirstRunSetupSelection initial = ReadInitialSelection();
+        bool saved = false;
+        bool ready = false;
         try
         {
             using var form = new FirstRunSetupForm(initial, allowLivePractice: allowLivePractice,
@@ -64,9 +67,31 @@ internal static class FirstRunSetup
                 {
                     // The runtime (including an elevated replacement) must read the
                     // chosen shortcuts and appearance before reporting readiness.
-                    SaveSelection(selection);
-                    WriteCompletionState(selection.StartupServiceSkipped, selection.ViewMode);
-                    await prepareRuntime(selection.StartupServiceSkipped);
+                    if (!saved)
+                    {
+                        try
+                        {
+                            // A startup failure after saving preferences must not look
+                            // like a migrated, already-configured installation.
+                            if (!File.Exists(AppPaths.SettingsPath))
+                                WriteCompletionState(selection.StartupServiceSkipped, selection.ViewMode, pending: true);
+                            SaveSelection(selection);
+                            saved = true;
+                        }
+                        catch (Exception ex) { throw new SetupStorageException(ex, beforeHandoff: true); }
+                    }
+
+                    // A retry can observe a replacement that already owns settings.
+                    if (!ready)
+                    {
+                        await prepareRuntime(selection.StartupServiceSkipped);
+                        ready = true;
+                    }
+                    try
+                    {
+                        await Task.Run(() => WriteCompletionState(selection.StartupServiceSkipped, selection.ViewMode));
+                    }
+                    catch (Exception ex) { throw new SetupStorageException(ex, beforeHandoff: false); }
                 });
             form.ShowStagedDialog();
         }
@@ -85,26 +110,17 @@ internal static class FirstRunSetup
         FirstRunSetupSelection initial = ReadInitialSelection();
         try
         {
-            using var form = new FirstRunSetupForm(initial, startupOnly: true);
-            if (!form.ShowStagedDialog(owner))
-            {
-                return false;
-            }
-
-            bool ready = StartupTaskService.IsReadyForCurrentBuild(out _);
-            if (ready)
-            {
-                try
+            using var form = new FirstRunSetupForm(initial, startupOnly: true,
+                prepareRuntime: async selection =>
                 {
-                    WriteCompletionState(startupServiceSkipped: false, form.ViewMode);
-                }
-                catch (Exception ex)
-                {
-                    ErrorLog.Write("FirstRunSetup.StartupState", ex);
-                }
-            }
-
-            return ready;
+                    try
+                    {
+                        await Task.Run(() => WriteCompletionState(startupServiceSkipped: false, selection.ViewMode));
+                    }
+                    catch (Exception ex) { throw new SetupStorageException(ex, beforeHandoff: false); }
+                });
+            // The startup-only form accepts only after its async verification.
+            return form.ShowStagedDialog(owner) && form.Selection is { StartupServiceSkipped: false };
         }
         catch (Exception ex)
         {
@@ -510,8 +526,9 @@ internal static class FirstRunSetup
         }
     }
 
-    private static int ReadCompletedVersion()
+    private static int ReadCompletedVersion(out bool pending)
     {
+        pending = false;
         try
         {
             if (!File.Exists(StatePath))
@@ -520,6 +537,8 @@ internal static class FirstRunSetup
             }
 
             using JsonDocument document = JsonDocument.Parse(File.ReadAllText(StatePath));
+            pending = document.RootElement.TryGetProperty("Pending", out JsonElement flag) &&
+                flag.ValueKind == JsonValueKind.True;
             return document.RootElement.TryGetProperty("Version", out JsonElement value) &&
                 value.TryGetInt32(out int version)
                 ? version
@@ -578,14 +597,16 @@ internal static class FirstRunSetup
 
     private static void WriteCompletionState(
         bool startupServiceSkipped,
-        SetupViewMode viewMode)
+        SetupViewMode viewMode,
+        bool pending = false)
     {
         var state = new JsonObject
         {
-            ["Version"] = CurrentSetupVersion,
+            ["Version"] = pending ? 0 : CurrentSetupVersion,
             ["StartupServiceSkipped"] = startupServiceSkipped,
             ["PreferredSetupView"] = viewMode.ToString()
         };
+        if (pending) state["Pending"] = true;
         WriteJsonAtomically(StatePath, state.ToJsonString(new JsonSerializerOptions
         {
             WriteIndented = true
@@ -595,6 +616,12 @@ internal static class FirstRunSetup
     private static void WriteJsonAtomically(string path, string json)
     {
         FilePersistence.WriteAllTextAtomic(path, json);
+    }
+
+    private sealed class SetupStorageException(Exception inner, bool beforeHandoff)
+        : Exception("Setup storage failed.", inner)
+    {
+        internal bool BeforeHandoff { get; } = beforeHandoff;
     }
 
     private sealed record FirstRunSetupSelection(
@@ -657,6 +684,9 @@ internal static class FirstRunSetup
         Verifying,
         Ready,
         Declined,
+        Pending,
+        OtherUser,
+        Standalone,
         Failed
     }
 
@@ -724,14 +754,18 @@ internal static class FirstRunSetup
         private readonly bool _allowLivePractice;
         private readonly Func<FirstRunSetupSelection, Task>? _prepareRuntime;
         private bool _preparingRuntime;
+        private bool _handoffStarted;
         private bool _runtimePreparationFailed;
+        private bool _storageFailed;
         private long _completionDismissAfter;
         private Keys _completionActivationKey;
         private bool _completionRequiresKeyRelease;
         private bool _startupStatusChecked;
-        private Process? _startupHelper;
+        private readonly System.Windows.Forms.Timer _approvalDeadline = new() { Interval = 180000 };
+        private readonly System.Threading.CancellationTokenSource _stopApproval = new();
+        private SetupStartupState _pendingStage;
         private Func<ProcessStartInfo, Task<Process?>> _launchStartupHelper = LaunchStartupHelperAsync;
-        private Func<Process, Task<int>> _waitForStartupHelper = WaitForStartupHelperAsync;
+        private Func<Process, System.Threading.CancellationToken, Task<int>> _waitForStartupHelper = WaitForStartupHelperAsync;
         private Func<Task<bool>> _verifyStartupService = VerifyStartupServiceAsync;
         private bool _captureMode;
         private bool _startupServiceSkipped;
@@ -941,18 +975,26 @@ internal static class FirstRunSetup
             };
             FormClosing += (_, e) =>
             {
-                if (StartupActionBlocksNavigation)
+                if (e.CloseReason == CloseReason.UserClosing && StartupActionBlocksNavigation)
                 {
                     e.Cancel = true;
                 }
             };
+            _approvalDeadline.Tick += (_, _) => MarkApprovalPending();
             ClientSizeChanged += (_, _) => UpdateResponsiveLayout(rebuildContent: false);
             _contentHost.ClientSizeChanged += (_, _) => UpdateResponsiveLayout(rebuildContent: false);
             Shown += (_, _) => UpdateResponsiveLayout(rebuildContent: false);
-            SystemEvents.UserPreferenceChanged += OnAccessibilityPreferenceChanged;
-
-            UpdateResponsiveLayout(rebuildContent: false);
-            ShowStep(startupOnly ? StartupStep : 0, animate: false);
+            try
+            {
+                UpdateResponsiveLayout(rebuildContent: false);
+                ShowStep(startupOnly ? StartupStep : 0, animate: false);
+                SystemEvents.UserPreferenceChanged += OnAccessibilityPreferenceChanged;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         internal FirstRunSetupSelection? Selection { get; private set; }
@@ -1992,7 +2034,7 @@ internal static class FirstRunSetup
         private void Continue()
         {
             if (StartupActionInProgress && _step == StartupStep) return;
-            if (_runtimePreparationFailed)
+            if (_runtimePreparationFailed || _storageFailed)
             {
                 _ = PrepareCompletionAsync();
                 return;
@@ -2020,18 +2062,31 @@ internal static class FirstRunSetup
 
             if (_startupState == SetupStartupState.Ready)
             {
-                if (_startupOnly)
-                {
-                    CompleteSetup(startupServiceSkipped: false);
-                }
-                else
-                {
-                    _startupServiceSkipped = false;
-                    _ = PrepareCompletionAsync();
-                }
+                _startupServiceSkipped = false;
+                if (_startupOnly && _prepareRuntime == null) CompleteSetup(startupServiceSkipped: false);
+                else _ = PrepareCompletionAsync();
                 return;
             }
 
+            if (_startupState == SetupStartupState.Standalone)
+            {
+                SkipStartupService();
+                return;
+            }
+            if (_startupState == SetupStartupState.Pending)
+            {
+                // Resume observing the same launch. Never start a second installer.
+                _startupState = _pendingStage;
+                _approvalDeadline.Start();
+                UpdateStartupServiceContent(relayout: false);
+                return;
+            }
+            if (_startupState == SetupStartupState.OtherUser)
+            {
+                _startupStatusChecked = false;
+                BeginStartupStatusCheck();
+                return;
+            }
             if (!StartupActionInProgress)
             {
                 _ = ConfigureStartupServiceAsync();
@@ -2059,18 +2114,28 @@ internal static class FirstRunSetup
 
         private async Task PrepareCompletionAsync()
         {
-            if (_preparingRuntime) return;
+            if (_preparingRuntime || _step != StartupStep) return;
             _preparingRuntime = true;
             _runtimePreparationFailed = false;
+            _storageFailed = false;
+            _handoffStarted = true;
             try
             {
                 UpdateStartupServiceContent();
                 // Paint the waiting state before starting the local runtime.
                 await Task.Yield();
+                if (IsDisposed || Disposing) return;
                 if (_prepareRuntime != null) await _prepareRuntime(CurrentSelection());
                 if (IsDisposed || Disposing) return;
                 _preparingRuntime = false;
-                ShowStep(CompleteStep);
+                if (_startupOnly) CompleteSetup(startupServiceSkipped: false);
+                else ShowStep(CompleteStep);
+            }
+            catch (SetupStorageException ex)
+            {
+                ErrorLog.Write("FirstRunSetup.Storage", ex.InnerException);
+                _storageFailed = true;
+                _handoffStarted = !ex.BeforeHandoff || _stopApproval.IsCancellationRequested;
             }
             catch (Exception ex)
             {
@@ -2086,11 +2151,16 @@ internal static class FirstRunSetup
 
         private void SkipStartupService()
         {
-            if (StartupActionInProgress)
+            if (_step != StartupStep || StartupActionInProgress || _handoffStarted)
             {
                 return;
             }
 
+            if (_startupState == SetupStartupState.Pending)
+            {
+                _approvalDeadline.Stop();
+                _stopApproval.Cancel();
+            }
             if (_startupOnly)
             {
                 Close();
@@ -2104,6 +2174,8 @@ internal static class FirstRunSetup
         private void ShowStep(int step, bool animate = true)
         {
             int nextStep = Math.Clamp(step, _startupOnly ? StartupStep : 0, _startupOnly ? StartupStep : CompleteStep);
+            if (_handoffStarted && nextStep < Math.Max(_step, StartupStep)) return;
+            if (nextStep != StartupStep) _storageFailed = false;
             bool enteringCompletion = nextStep == CompleteStep && _step != CompleteStep;
             if (_step == 3 && nextStep != 3)
             {
@@ -2157,7 +2229,7 @@ internal static class FirstRunSetup
 
         private void StartLivePractice()
         {
-            if (!_allowLivePractice || _practiceContext != null || _captureMode)
+            if (!_allowLivePractice || _practiceContext != null || _captureMode || _handoffStarted)
             {
                 return;
             }
@@ -2575,7 +2647,11 @@ internal static class FirstRunSetup
                 {
                     if (!StartupActionBlocksNavigation)
                     {
-                        if (_step > 0 && !_startupOnly)
+                        if (_step == CompleteStep)
+                        {
+                            CompleteSetup(_startupServiceSkipped);
+                        }
+                        else if (_step > 0 && !_startupOnly && !_handoffStarted && _startupState != SetupStartupState.Pending)
                         {
                             ShowStep(_step - 1);
                         }
@@ -2683,6 +2759,22 @@ internal static class FirstRunSetup
                 return new SetupValidation(
                     SetupValidationLevel.Error,
                     T("Setup.ShortcutDuplicate"), "Setup.ShortcutDuplicate");
+            }
+
+            if (TrayContext.IsReservedShortcut(key, _initial.InvertKey) ||
+                TrayContext.IsReservedShortcut(key, _initial.FollowCursorKey))
+            {
+                return new SetupValidation(
+                    SetupValidationLevel.Error,
+                    T("Settings.ShortcutErrorReserved"), "Settings.ShortcutErrorReserved");
+            }
+
+            if (TrayContext.ShortcutKeyConflictId(key) == Keys.ControlKey &&
+                (_initial.InvertKey == Keys.F || _initial.FollowCursorKey == Keys.F))
+            {
+                return new SetupValidation(
+                    SetupValidationLevel.Warning,
+                    T("Settings.ShortcutWarningSearch"), "Settings.ShortcutWarningSearch");
             }
 
             if (key is Keys.LWin or Keys.RWin or Keys.Menu or Keys.LMenu or Keys.RMenu)
@@ -2923,7 +3015,8 @@ internal static class FirstRunSetup
             UpdateStartupServiceContent(relayout: false);
             try
             {
-                bool ready = await Task.Run(() => StartupTaskService.IsReadyForCurrentBuild(out _));
+                StartupTaskInfo info = await StartupTaskService.GetStatusInfoAsync(forceRefresh: true);
+                bool ready = info.Status == StartupTaskStatus.Ready;
                 if (IsDisposed || Disposing)
                 {
                     return;
@@ -2934,7 +3027,10 @@ internal static class FirstRunSetup
                 if (IsDisposed || Disposing) return;
                 _startupState = ready
                     ? SetupStartupState.Ready
-                    : SetupStartupState.NotConfigured;
+                    : StartupTaskService.IsOwnedByDifferentUser(info)
+                        ? SetupStartupState.OtherUser
+                        : InstalledAppService.IsStandalonePayload(Environment.ProcessPath)
+                            ? SetupStartupState.NotConfigured : SetupStartupState.Standalone;
                 UpdateStartupServiceContent(relayout: false);
             }
             catch (Exception ex)
@@ -2970,115 +3066,108 @@ internal static class FirstRunSetup
             _startupServiceTile?.Update();
             _footer.Update();
 
-            Process? helper;
+            var cancellation = _stopApproval.Token;
+            _approvalDeadline.Start();
             try
             {
                 string currentUser = string.IsNullOrWhiteSpace(Environment.UserDomainName)
                     ? Environment.UserName
                     : Environment.UserDomainName + "\\" + Environment.UserName;
-                helper = _startupHelper;
-                if (helper == null || helper.HasExited)
+                var launch = _launchStartupHelper(new ProcessStartInfo
                 {
-                    helper?.Dispose();
-                    _startupHelper = null;
-                    helper = await _launchStartupHelper(new ProcessStartInfo
-                    {
-                        FileName = exePath,
-                        UseShellExecute = true,
-                        Verb = "runas",
-                        WindowStyle = ProcessWindowStyle.Hidden,
-                        ErrorDialogParentHandle = Handle,
-                        Arguments = Program.SetupStartupTaskInstallFlag +
-                            " --startup-task-user " +
-                            QuoteProcessArgument(currentUser)
-                    });
-                    _startupHelper = helper;
+                    FileName = exePath,
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    ErrorDialogParentHandle = Handle,
+                    Arguments = Program.SetupStartupTaskInstallFlag +
+                        " --startup-task-user " + QuoteProcessArgument(currentUser)
+                });
+                using Process? helper = await ObserveLaunchAsync(launch, cancellation);
+                if (cancellation.IsCancellationRequested || IsDisposed || Disposing) return;
+                if (helper == null)
+                {
+                    _startupState = SetupStartupState.Failed;
+                    return;
                 }
+
+                // Keep the pending warning visible until the user retries or the
+                // original transaction ends. Leaving never kills an approved install.
+                if (_startupState == SetupStartupState.Pending)
+                    _pendingStage = SetupStartupState.Installing;
+                else
+                {
+                    _startupState = SetupStartupState.Installing;
+                    UpdateStartupServiceContent(relayout: false);
+                }
+
+                int exitCode = await _waitForStartupHelper(helper, cancellation);
+                if (cancellation.IsCancellationRequested || IsDisposed || Disposing) return;
+                _approvalDeadline.Stop();
+                if (exitCode != 0)
+                {
+                    _startupState = exitCode switch
+                    {
+                        2 => SetupStartupState.OtherUser,
+                        3 => SetupStartupState.Standalone,
+                        _ => SetupStartupState.Failed
+                    };
+                    return;
+                }
+
+                _startupState = SetupStartupState.Verifying;
+                UpdateStartupServiceContent(relayout: false);
+                bool ready = await _verifyStartupService();
+                if (IsDisposed || Disposing) return;
+                if (ready && _startupServiceTile != null)
+                    await _startupServiceTile.CompleteProgressAsync();
+                if (IsDisposed || Disposing) return;
+                _startupState = ready ? SetupStartupState.Ready : SetupStartupState.Failed;
+                if (ready) _startupServiceSkipped = false;
             }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
             {
                 _startupState = SetupStartupState.Declined;
-                UpdateStartupServiceContent(relayout: false);
-                return;
             }
             catch (Exception ex)
             {
-                ErrorLog.Write("FirstRunSetup.StartupLaunch", ex);
+                ErrorLog.Write("FirstRunSetup.StartupInstall", ex);
                 _startupState = SetupStartupState.Failed;
-                UpdateStartupServiceContent(relayout: false);
-                return;
             }
-
-            if (helper == null)
+            finally
             {
-                _startupState = SetupStartupState.Failed;
-                UpdateStartupServiceContent(relayout: false);
-                return;
-            }
-
-            _startupState = SetupStartupState.Installing;
-            UpdateStartupServiceContent(relayout: false);
-            {
-                try
+                if (!IsDisposed && !Disposing && !cancellation.IsCancellationRequested)
                 {
-                    // A stuck elevated helper must not permanently trap the user
-                    // on this page. A retry observes the same running helper.
-                    int exitCode = await _waitForStartupHelper(helper);
-                    if (IsDisposed || Disposing)
-                    {
-                        return;
-                    }
-
-                    _startupState = SetupStartupState.Verifying;
+                    _approvalDeadline.Stop();
                     UpdateStartupServiceContent(relayout: false);
-                    bool ready = await _verifyStartupService();
-                    if (IsDisposed || Disposing)
-                    {
-                        return;
-                    }
-
-                    if (exitCode == 0 && ready)
-                    {
-                        if (_startupServiceTile != null)
-                        {
-                            await _startupServiceTile.CompleteProgressAsync();
-                        }
-                        if (IsDisposed || Disposing)
-                        {
-                            return;
-                        }
-
-                        _startupState = SetupStartupState.Ready;
-                        _startupServiceSkipped = false;
-                    }
-                    else
-                    {
-                        _startupState = SetupStartupState.Failed;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    ErrorLog.Write("FirstRunSetup.StartupWait", ex);
-                    _startupState = SetupStartupState.Failed;
-                }
-                finally
-                {
-                    try
-                    {
-                        if (!IsDisposed && helper.HasExited)
-                        {
-                            _startupHelper = null;
-                            helper.Dispose();
-                        }
-                    }
-                    catch (InvalidOperationException) { /* The form disposed its process handle. */ }
-                    catch (Win32Exception ex) { ErrorLog.Write("FirstRunSetup.StartupCleanup", ex); }
                 }
             }
+        }
 
-            if (!IsDisposed && !Disposing)
+        private void MarkApprovalPending()
+        {
+            _approvalDeadline.Stop();
+            if (_startupState is not (SetupStartupState.AwaitingApproval or SetupStartupState.Installing)) return;
+            _pendingStage = _startupState;
+            _startupState = SetupStartupState.Pending;
+            UpdateStartupServiceContent(relayout: false);
+        }
+
+        private static async Task<Process?> ObserveLaunchAsync(
+            Task<Process?> launch, System.Threading.CancellationToken cancellation)
+        {
+            try { return await launch.WaitAsync(cancellation).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
-                UpdateStartupServiceContent(relayout: false);
+                // A late UAC answer still transfers a Process handle, even after
+                // the form and its message loop are gone.
+                _ = launch.ContinueWith(task =>
+                {
+                    if (task.IsCompletedSuccessfully) task.Result?.Dispose();
+                    else if (task.IsFaulted) ErrorLog.Write("FirstRunSetup.LateLaunch", task.Exception);
+                }, TaskScheduler.Default);
+                throw;
             }
         }
 
@@ -3095,10 +3184,9 @@ internal static class FirstRunSetup
             return result.Task;
         }
 
-        private static async Task<int> WaitForStartupHelperAsync(Process helper)
+        private static async Task<int> WaitForStartupHelperAsync(Process helper, System.Threading.CancellationToken cancellation)
         {
-            if (!await ProcessOutput.WaitForExitAsync(helper, TimeSpan.FromMinutes(3)))
-                throw new TimeoutException("The startup helper did not finish within three minutes.");
+            await helper.WaitForExitAsync(cancellation).ConfigureAwait(false);
             return helper.ExitCode;
         }
 
@@ -3113,7 +3201,7 @@ internal static class FirstRunSetup
             if (_step != StartupStep)
             {
                 _continueButton.Text = T(ContinueTextKey);
-                _continueButton.Enabled = true;
+                _continueButton.Enabled = _step != 2 || !HasShortcutErrors();
                 _skipButton.Visible = false;
                 _backButton.Enabled = true;
                 UpdateViewSelectorAvailability();
@@ -3127,6 +3215,7 @@ internal static class FirstRunSetup
             // stay green instead of restarting its installation animation.
             bool showRuntimeProgress = _preparingRuntime && _startupState != SetupStartupState.Ready;
             string statusText = T(showRuntimeProgress ? "Setup.RuntimeStarting" :
+                _storageFailed ? "Setup.StorageFailed" :
                 _runtimePreparationFailed ? "Setup.RuntimeFailed" : _startupState switch
             {
                 SetupStartupState.Checking => "Setup.StartupStatusChecking",
@@ -3136,6 +3225,9 @@ internal static class FirstRunSetup
                 SetupStartupState.Verifying => "Setup.StartupStatusVerifying",
                 SetupStartupState.Ready => "Setup.StartupStatusReady",
                 SetupStartupState.Declined => "Setup.StartupStatusDeclined",
+                SetupStartupState.Pending => "Setup.StartupStatusPending",
+                SetupStartupState.OtherUser => "Setup.StartupStatusOtherUser",
+                SetupStartupState.Standalone => "Setup.StartupStatusStandalone",
                 _ => "Setup.StartupStatusFailed"
             });
             _startupServiceTile?.UpdateContent(
@@ -3146,7 +3238,7 @@ internal static class FirstRunSetup
                 T("Setup.StartupBenefitApproval"),
                 statusText,
                 showRuntimeProgress ? SetupStartupState.Verifying :
-                    _runtimePreparationFailed ? SetupStartupState.Failed : _startupState);
+                    _runtimePreparationFailed || _storageFailed ? SetupStartupState.Failed : _startupState);
             if (_startupServiceTile != null) _startupServiceTile.SlowStatus = T(
                 _preparingRuntime ? "Setup.RuntimeStarting" : "Setup.StartupStatusSlow");
 
@@ -3156,8 +3248,8 @@ internal static class FirstRunSetup
                 _viewMode == SetupViewMode.Accessible ? 9.2f : 10.5f,
                 FontStyle.Bold);
             _continueButton.Enabled = !busy;
-            _backButton.Enabled = !busy && !_runtimePreparationFailed;
-            _skipButton.Visible = !busy && !_runtimePreparationFailed && _startupState != SetupStartupState.Ready;
+            _backButton.Enabled = !busy && !_handoffStarted && _startupState != SetupStartupState.Pending;
+            _skipButton.Visible = !busy && !_handoffStarted && _startupState is not (SetupStartupState.Ready or SetupStartupState.Standalone);
             _skipButton.Enabled = !busy;
             UpdateViewSelectorAvailability();
             UpdateAccessibilityText();
@@ -3200,6 +3292,7 @@ internal static class FirstRunSetup
             _skipButton.AccessibleDefaultActionDescription = _skipButton.AccessibleDescription;
             _continueButton.AccessibleName = _continueButton.Text;
             _continueButton.AccessibleDescription = T(
+                ContinueTextKey == "Setup.StartupSkip" ? "Setup.AccessibilitySkip" :
                 _step == CompleteStep
                     ? "Setup.AccessibilityFinish"
                     : _step == StartupStep
@@ -3242,12 +3335,13 @@ internal static class FirstRunSetup
             : Translations(ContinueTextKey);
 
         private string ContinueTextKey => _preparingRuntime ? "Setup.StartupPleaseWait" :
-            _runtimePreparationFailed ? "Setup.StartupRetry" : _step != StartupStep
+            _runtimePreparationFailed || _storageFailed ? "Setup.StartupRetry" : _step != StartupStep
             ? (_step == CompleteStep ? "Setup.Finish" : "Setup.Continue")
             : _startupState switch
             {
                 SetupStartupState.Ready => "Setup.Finish",
-                SetupStartupState.Declined or SetupStartupState.Failed => "Setup.StartupRetry",
+                SetupStartupState.Declined or SetupStartupState.Failed or SetupStartupState.Pending or SetupStartupState.OtherUser => "Setup.StartupRetry",
+                SetupStartupState.Standalone => "Setup.StartupSkip",
                 SetupStartupState.NotConfigured => "Setup.StartupConfigure",
                 _ => "Setup.StartupPleaseWait"
             };
@@ -3491,8 +3585,9 @@ internal static class FirstRunSetup
             {
                 if (_capturingHotkey) Application.RemoveMessageFilter(this);
                 SystemEvents.UserPreferenceChanged -= OnAccessibilityPreferenceChanged;
-                _startupHelper?.Dispose();
-                _startupHelper = null;
+                _approvalDeadline.Dispose();
+                if (!_stopApproval.IsCancellationRequested) _stopApproval.Cancel();
+                _stopApproval.Dispose();
                 StopLivePractice();
                 foreach (Font font in _ownedFonts.Values)
                 {
@@ -3779,7 +3874,7 @@ internal static class FirstRunSetup
         private bool _completingProgress;
         private static readonly string[] StatusKeys = Enum.GetNames<SetupStartupState>()
             .Select(state => "Setup.StartupStatus" + state).Concat(new[]
-                { "Setup.StartupStatusSlow", "Setup.RuntimeStarting", "Setup.RuntimeFailed" }).ToArray();
+                { "Setup.StartupStatusSlow", "Setup.RuntimeStarting", "Setup.RuntimeFailed", "Setup.StorageFailed" }).ToArray();
 
         public override Size GetPreferredSize(Size proposedSize)
         {
@@ -4297,7 +4392,7 @@ internal static class FirstRunSetup
             Color statusColor = _state switch
             {
                 SetupStartupState.Ready => _palette.SuccessText,
-                SetupStartupState.Failed => _palette.ErrorText,
+                SetupStartupState.Failed or SetupStartupState.OtherUser or SetupStartupState.Standalone => _palette.ErrorText,
                 _ => _palette.WarningText
             };
             if (IsBusy && _completionSuccessBlend > 0f)

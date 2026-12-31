@@ -4,7 +4,44 @@ namespace QuickZoom;
 
 internal sealed partial class TrayContext
 {
-    private EmergencyExit? _emergencyExit;
+    private static volatile TrayContext? _currentRuntime;
+    private static int _reportingFault;
+
+    internal static void HandleProcessFailure(Exception? ex)
+    {
+        // A terminating worker cannot safely invoke forms or wait for the UI.
+        try { _currentRuntime?.TryRestoreBeforeForcedExit(); }
+        finally { ErrorLog.WriteCrash("AppDomain", ex); }
+    }
+
+    internal static void HandleUiFailure(Exception ex)
+    {
+        if (Interlocked.Exchange(ref _reportingFault, 1) != 0) return;
+        TrayContext? owner = _currentRuntime;
+        try
+        {
+            owner?.StopRuntime();
+            ErrorLog.WriteCrash("UI", ex);
+            MessageBox.Show(owner?.L("Error.RuntimeStopped") ??
+                "QuickZoom stopped after an unexpected error. Reopen QuickZoom to start again.",
+                "QuickZoom", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            // Modal setup and repair loops must not resume a failed session.
+            Environment.Exit(1);
+        }
+    }
+
+    private void HandleRuntimeFailure(string source, Exception ex)
+    {
+        if (_runtimeStopped || _screenshotMode || !ReferenceEquals(_currentRuntime, this))
+        {
+            ErrorLog.WriteThrottled(source, ex);
+            return;
+        }
+        HandleUiFailure(ex);
+    }
 
     // Register independently of the hook and UI pumps. Only the owning UI
     // thread disposes controls. A stalled owner requires explicit confirmation.
@@ -87,7 +124,8 @@ internal sealed partial class TrayContext
                     catch (InvalidOperationException) { }
                     if (SpinWait.SpinUntil(() => _disposed, 1500)) break;
                     if (MessageBox.Show(_stalledMessage, "QuickZoom", MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes && !_disposed)
+                        MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2,
+                        MessageBoxOptions.DefaultDesktopOnly) == DialogResult.Yes && !_disposed)
                     {
                         _owner.TryRestoreBeforeForcedExit();
                         Environment.Exit(1);
@@ -126,6 +164,7 @@ internal sealed partial class TrayContext
             try
             {
                 var identity = IdentityColorEffect;
+                ResetInputTransform();
                 MagSetFullscreenTransform(1, 0, 0);
                 MagSetFullscreenColorEffect(ref identity);
             }

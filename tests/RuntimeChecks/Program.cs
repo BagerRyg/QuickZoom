@@ -40,7 +40,7 @@ internal static class RuntimeChecks
         }
         if (args.Contains("--setup-startup"))
         {
-            SetupStartupChecks.Run(Assembly.Load("QuickZoom"), args[0]);
+            SetupStartupChecks.Run(Assembly.Load("QuickZoom"), args[0], capture: !args.Contains("--no-render"));
             return;
         }
         if (args.Contains("--tracking-ui"))
@@ -242,6 +242,16 @@ internal static class RuntimeChecks
             if (File.Exists(path)) File.SetAttributes(path, FileAttributes.Normal);
         }
         ReliabilityChecks.Run(assembly, root);
+        if (args.Contains("--safety-checks"))
+        {
+            TrackingChecks.Run(assembly);
+            PersistenceReleaseChecks.Run(assembly, root);
+            UiReleaseChecks.RunConfirmationChecks(assembly, root);
+            NativeRecoveryChecks.Run(assembly, root);
+            InputReleaseChecks.Run(assembly, root);
+            StartupReleaseChecks.Run(assembly, root);
+            return;
+        }
         RunReleaseChecks(assembly, root);
         Console.WriteLine("All runtime checks passed; no live app, scheduled task, or user preferences were changed.");
         if (!args.Contains("--no-render")) ValidateStartupCompletion(assembly);
